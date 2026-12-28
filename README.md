@@ -1,0 +1,20 @@
+# Matinee
+
+A liquid glass movie player for the videos in your Google Drive, made for the iPhone home screen (iOS 17.1 or later).
+
+- Plays MKV, MP4, MOV, WebM and TS straight from Drive, without converting or downloading the whole file
+- Remembers your spot in every movie and episode, on every device you connect
+- Finds covers, descriptions and episode names, and lets you choose the right title when a file name is unclear
+- Sound tracks, text subtitles (inside the file or an `.srt` beside it), speed, picture in picture
+
+## Put it online
+1. Settings → General → Danger Zone → Change visibility → **Public** (free GitHub Pages needs this; there is nothing private in the code)
+2. Settings → Pages → Branch: **main**, folder **/ (root)** → Save
+3. After a minute, open the address it shows in Safari → Share → **Add to Home Screen**
+
+The app walks you through connecting Google Drive. Your Drive link is stored only on your phone, never in this repo.
+
+## How it works
+`engine.js` reads the file in small pieces, takes the video and sound out of the MKV unchanged and hands them to Safari as fragmented MP4. DTS and TrueHD sound is decoded on the phone and folded to stereo. `link.gs` is the script you paste into your own Google account.
+
+Built on [Mediabunny](https://mediabunny.dev) (MPL-2.0, in `vendor/`). Titles and covers come from Cinemeta.

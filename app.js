@@ -1,0 +1,640 @@
+import { Engine, ByteStore, blobStore, parseSubs, PlayError } from './engine.js';
+
+/* ================= helpers ================= */
+const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const ico = n => `<svg aria-hidden="true"><use href="#i-${n}"/></svg>`;
+const norm = s => String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/&/g, 'and').replace(/['’]/g, '').replace(/[^a-z0-9\u0080-\uffff]+/g, ' ').trim();
+const hue = s => { let h = 7; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
+const clock = s => { s = Math.max(0, Math.floor(s || 0)); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s % 60).padStart(2, '0'); };
+const mins = s => { const m = Math.max(1, Math.round(s / 60)); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} hr${m % 60 ? ` ${m % 60} min` : ''}`; };
+const gb = n => n > 1e9 ? (n / 1e9).toFixed(1) + ' GB' : Math.round(n / 1e6) + ' MB';
+const pic = u => /^https:\/\//.test(u || '') ? esc(u) : '';
+const big = u => (u || '').replace('/poster/small/', '/poster/medium/');
+const wait = ms => new Promise(r => setTimeout(r, ms));
+let tt; const toast = (t, ms = 2600) => { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(tt); tt = setTimeout(() => e.classList.remove('on'), ms); };
+document.addEventListener('error', e => { if (e.target.tagName === 'IMG') { e.target.dispatchEvent(new Event('gone')); e.target.parentElement?.classList.add('noimg'); if (e.target.classList.contains('logo')) e.target.outerHTML = `<h2>${esc(e.target.alt)}</h2>`; } }, true);
+
+/* ================= saved on this phone ================= */
+const db = new Promise(r => { try { const q = indexedDB.open('matinee', 1); q.onupgradeneeded = () => q.result.createObjectStore('kv'); q.onsuccess = () => r(q.result); q.onerror = () => r(null); } catch { r(null); } });
+const get = async k => { const d = await db; return d && new Promise(r => { const q = d.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => r(q.result); q.onerror = () => r(); }); };
+const put = async (k, v) => { const d = await db; if (d) try { d.transaction('kv', 'readwrite').objectStore('kv').put(v, k); } catch {} };
+
+// m: file -> [type, titleId, season, episode, changed, name, year]   type: m movie, s show, x hidden, o other
+// p: file -> [position, length, changed, watched]
+const S = { link: '', files: {}, subs: [], m: {}, p: {}, meta: {}, tried: {}, prefs: {}, synced: 0 };
+const KEYS = Object.keys(S);
+const later = {}; const save = k => { clearTimeout(later[k]); later[k] = setTimeout(() => put(k, S[k]), 250); };
+
+/* ================= Google Drive ================= */
+const VIDEO = /\.(mkv|mp4|m4v|mov|webm|ts|m2ts|mts|avi|wmv|flv|mpg|mpeg)$/i, SUBS = /\.(srt|vtt)$/i;
+class LinkError extends Error {}
+let tok = null, tokP = null;
+async function askLink(a, link = S.link) {
+  let r, t;
+  try { r = await fetch(`${link}?a=${a}&n=${Date.now()}`, { credentials: 'omit' }); t = await r.text(); }
+  catch { throw new LinkError(navigator.onLine === false ? 'You’re offline.' : 'Google didn’t let the app in. In step 3, check that “Who has access” is set to Anyone.'); }
+  try { return JSON.parse(t); } catch { throw new LinkError('That link answered, but not the right way. Check that you pasted the whole script and that “Who has access” is Anyone.'); }
+}
+function token(fresh) {
+  if (tok && !fresh && Date.now() - tok.at < 45 * 6e4) return tok.t;
+  return tokP ||= askLink('token').then(d => { if (!d.token) throw new LinkError('The link didn’t return access.'); tok = { t: d.token, at: Date.now() }; return tok.t; }).finally(() => { tokP = null; });
+}
+async function drive(path, opt = {}, again) {
+  const t = await token(again);
+  const r = await fetch('https://www.googleapis.com/drive/v3/' + path, { ...opt, headers: { ...opt.headers, Authorization: 'Bearer ' + t } });
+  if (r.ok) return r;
+  if (r.status === 401 && !again) return drive(path, opt, true);
+  const why = (await r.json().catch(() => ({}))).error || {}, code = why.errors?.[0]?.reason || '';
+  let msg = why.message || 'Google Drive error ' + r.status, fatal = r.status < 500 && r.status !== 429 && !/rateLimit/i.test(code) && r.status !== 401;
+  if (/accessNotConfigured|SERVICE_DISABLED/.test(code + JSON.stringify(why))) msg = 'Step 2 was missed: add “Google Drive API” under Services in your script, then deploy again.';
+  else if (r.status === 404) msg = 'This file isn’t in your Drive anymore.';
+  else if (/downloadQuota/i.test(code)) msg = 'Google paused downloads of this file for now because it was played a lot. Try again later.';
+  throw Object.assign(new Error(msg), { fatal });
+}
+const driveStore = f => new ByteStore(f.size, async (s, e, signal) => {
+  const r = await drive(`files/${encodeURIComponent(f.id)}?alt=media&supportsAllDrives=true`, { headers: { Range: `bytes=${s}-${e - 1}` }, signal });
+  if (r.status !== 206 && s > 0) throw new Error('Drive ignored the range');
+  return r.body;
+});
+async function listAll(q, fields) {
+  let out = [], page = '';
+  do {
+    const u = new URLSearchParams({ q, fields: `nextPageToken,files(${fields})`, pageSize: '1000', supportsAllDrives: 'true', includeItemsFromAllDrives: 'true' });
+    if (page) u.set('pageToken', page);
+    const d = await (await drive('files?' + u)).json();
+    out = out.concat(d.files || []); page = d.nextPageToken || '';
+  } while (page && out.length < 20000);
+  return out;
+}
+
+let syncing = false;
+async function sync(loud) {
+  if (!S.link || syncing) return;
+  syncing = true;
+  try {
+    const [files, folders, cloud] = await Promise.all([
+      listAll(`trashed=false and (mimeType contains 'video/' or mimeType='application/x-matroska' or mimeType='application/x-subrip' or mimeType='text/vtt' or name contains 'mkv' or name contains 'srt' or name contains 'vtt')`,
+        'id,name,size,mimeType,createdTime,parents,videoMediaMetadata(durationMillis,height)'),
+      listAll(`trashed=false and mimeType='application/vnd.google-apps.folder'`, 'id,name,parents'),
+      askLink('load').catch(() => null),
+    ]);
+    const fo = Object.fromEntries(folders.map(f => [f.id, f])), next = {}; S.subs = [];
+    for (const f of files) {
+      if (SUBS.test(f.name)) { S.subs.push({ id: f.id, name: f.name, dir: f.parents?.[0] || '' }); continue; }
+      if (!f.size || !(VIDEO.test(f.name) || f.mimeType?.startsWith('video/'))) continue;
+      const d1 = fo[f.parents?.[0]], d2 = fo[d1?.parents?.[0]];
+      next[f.id] = { id: f.id, name: f.name, size: +f.size, at: Date.parse(f.createdTime) || 0, dir: d1?.id || f.parents?.[0] || '', up: [d1?.name || '', d2?.name || ''], dur: (f.videoMediaMetadata?.durationMillis || 0) / 1000, h: f.videoMediaMetadata?.height || 0 };
+    }
+    S.files = next; S.synced = Date.now();
+    if (cloud) for (const [k, t] of [['m', 4], ['p', 2]]) for (const id in cloud[k] || {}) if (!S[k][id] || cloud[k][id][t] > S[k][id][t]) S[k][id] = cloud[k][id];
+    ['files', 'subs', 'm', 'p', 'synced'].forEach(save);
+    render(); await autoMatch(); await fillMeta();
+    if (loud) toast('Your library is up to date');
+  } catch (e) { if (loud || !Object.keys(S.files).length) toast(e.message, 5000); }
+  finally { syncing = false; render(); }
+}
+// Changes go to the phone right away and to your Google link shortly after.
+const dirty = { m: {}, p: {} }; let pushT;
+function mark(k, id) { dirty[k][id] = S[k][id]; save(k); if (!S.link || id.startsWith('local:')) return; pushT ||= setTimeout(push, k === 'm' ? 3000 : 25000); }
+async function push(now) {
+  clearTimeout(pushT); pushT = null;
+  if (!S.link) return;
+  const b = {}; for (const k of ['m', 'p']) { const e = Object.entries(dirty[k]).filter(([id]) => !id.startsWith('local:')); if (e.length) b[k] = Object.fromEntries(e); dirty[k] = {}; }
+  if (!b.m && !b.p) return;
+  const body = JSON.stringify(b);
+  try { await fetch(S.link, { method: 'POST', body, credentials: 'omit', keepalive: !!now && body.length < 6e4 }); }
+  catch { for (const k in b) dirty[k] = { ...b[k], ...dirty[k] }; if (!now) pushT = setTimeout(push, 60000); }
+}
+
+/* ================= names -> titles ================= */
+const JUNK = /\b(2160p|1080[pi]|720p|480p|576p|4k|uhd|hdr\d*|dv|dovi|blu ?ray|b[dr]rip|web ?dl|web ?rip|web|hdtv|dvd ?rip|dvd|remux|x26[45]|h ?26[45]|hevc|avc|av1|10 ?bit|aac\d*|ac3|e?ac3|ddp?\d*|dts|truehd|atmos|proper|repack|extended|unrated|remastered|imax|multi|dual ?audio|complete|criterion|theatrical|directors cut|nf|amzn|dsnp|hmax|atvp)\b/i;
+const HOME = /^(img|vid|mvi|dsc|pxl|gx|gh|gopr|dji|mov|screen ?rec|rpreplay|whatsapp|trim|snapchat|video|fullsizerender|copy of img)[\s_.-]?[\d_]|^\d{8}[_ ]|^(rpreplay|screen ?recording|trim\.)/i;
+function parse(f) {
+  const clean = s => s.replace(/\.[a-z0-9]{2,4}$/i, '').replace(/^\[[^\]]*\]\s*/, '').replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const cut = s => {
+    let y = 0; s = s.replace(/^(www \S+ \S+)\s*-\s*/i, '');
+    const ys = [...s.matchAll(/[([ ]((?:19|20)\d\d)(?=[)\] ]|$)/g)].filter(m => m.index > 0);
+    if (ys.length) { const m = ys[ys.length - 1]; y = +m[1]; s = s.slice(0, m.index); }
+    const j = s.search(JUNK); if (j > 0) s = s.slice(0, j);
+    return { title: s.replace(/[[({][^\])}]*$/, '').replace(/[[(]\s*[\])]/g, '').replace(/[\s\-–:,]+$/, '').trim(), year: y };
+  };
+  const n = clean(f.name), [d1, d2] = (f.up || ['', '']).map(x => x.replace(/[._]+/g, ' ').trim());
+  const seasonDir = /^(?:season|series|s)\s*0?(\d{1,2})\b/i.exec(d1) || /\b(?:season|s)\s*0?(\d{1,2})\b/i.exec(d1);
+  let m = /(.*?)\s*[-([ ]*\bS(\d{1,2}) ?[-x]? ?E(\d{1,3})/i.exec(n) || /(.*?)\s*[-([ ]*\b(\d{1,2})x(\d{2,3})\b/.exec(n) || /(.*?)\s*-?\s*season (\d{1,2}).*?ep(?:isode)? ?(\d{1,3})/i.exec(n);
+  if (!m && seasonDir) { const e = /(?:^|\b(?:e|ep|episode)\s*|\s-\s)0?(\d{1,3})\b/i.exec(n); if (e) m = [0, '', seasonDir[1], e[1]]; }
+  if (m) {
+    let t = cut(m[1] || '');
+    if (!t.title) t = cut(/^(season|series|s)\s*\d/i.test(d1) ? d2 : d1.replace(/\b(season|s)\s*\d.*$/i, ''));
+    return { type: 's', ...t, s: +m[2], e: +m[3] };
+  }
+  const t = cut(n);
+  return { type: 'm', title: t.title || n, year: t.year };
+}
+const CINE = 'https://v3-cinemeta.strem.io/';
+async function lookup(type, q) {
+  q = q.trim(); if (!q) return [];
+  const r = await fetch(`${CINE}catalog/${type === 's' ? 'series' : 'movie'}/top/search=${encodeURIComponent(q)}.json`);
+  if (!r.ok) throw new Error('The movie database isn’t answering right now.');
+  return ((await r.json()).metas || []).filter(x => /^tt\d+$/.test(x.id)).map(x => ({ id: x.id, type, name: x.name, year: parseInt(x.releaseInfo || x.year) || 0, poster: x.poster }));
+}
+const metaBusy = {};
+async function meta(type, id) {
+  const have = S.meta[id];
+  if (!/^tt\d+$/.test(id) || (have && Date.now() - have.at < (type === 's' ? 7 : 60) * 864e5)) return have;
+  return metaBusy[id] ||= (async () => {
+    try {
+      const x = (await (await fetch(`${CINE}meta/${type === 's' ? 'series' : 'movie'}/${id}.json`)).json()).meta;
+      if (!x) return have;
+      const e = {}; if (type === 's') for (const v of x.videos || []) e[`${v.season}.${v.episode ?? v.number}`] = [v.name || v.title || '', v.thumbnail || '', (v.overview || v.description || '').slice(0, 260)];
+      S.meta[id] = { at: Date.now(), name: x.name, year: parseInt(x.releaseInfo || x.year) || 0, poster: x.poster, bg: x.background, logo: x.logo, text: x.description || '', genres: (x.genres || x.genre || []).slice(0, 4), cast: (x.cast || []).slice(0, 6), run: x.runtime || '', rate: x.imdbRating || '', eps: e };
+      save('meta'); return S.meta[id];
+    } catch { return have; } finally { delete metaBusy[id]; }
+  })();
+}
+async function pool(list, n, fn) { let i = 0; await Promise.all(Array.from({ length: n }, async () => { while (i < list.length) await fn(list[i++]); })); }
+function assign(f, type, hit, s = 0, e = 0) { S.m[f.id] = [type, hit.id, s, e, Date.now(), hit.name, hit.year || 0]; mark('m', f.id); }
+async function autoMatch() {
+  const groups = {};
+  for (const f of Object.values(S.files)) {
+    if (S.m[f.id]) continue;
+    const g = parse(f);
+    if (g.type === 'm' && (HOME.test(f.name) || (f.dur && f.dur < 480))) { S.m[f.id] = ['o', '', 0, 0, 1, '', 0]; continue; }
+    if (S.tried[f.id] > Date.now() - 7 * 864e5) continue;
+    (groups[g.type + norm(g.title) + g.year] ||= { ...g, list: [] }).list.push([f, g]);
+  }
+  save('m');
+  let n = 0;
+  await pool(Object.values(groups), 4, async g => {
+    try {
+      const hits = await lookup(g.type, g.title), t = norm(g.title);
+      const same = hits.filter(h => norm(h.name) === t), near = h => !g.year || !h.year || Math.abs(h.year - g.year) <= 1;
+      const hit = same.find(near) || (g.year ? hits.slice(0, 5).find(h => h.year === g.year && (norm(h.name).startsWith(t) || t.startsWith(norm(h.name)))) : g.type === 's' && !same.length && hits.length && norm(hits[0].name).startsWith(t + ' ') && hits.length === 1 ? hits[0] : null);
+      for (const [f, x] of g.list) hit ? assign(f, g.type, hit, x.s || 0, x.e || 0) : S.tried[f.id] = Date.now();
+      if (++n % 6 === 0) render();
+    } catch {}
+  });
+  save('tried');
+}
+async function fillMeta() { let n = 0; await pool(titles().filter(t => !S.meta[t.id]), 4, async t => { await meta(t.type, t.id); if (++n % 6 === 0) render(); }); }
+
+/* ================= library ================= */
+function titles() {
+  const by = {};
+  for (const f of Object.values(S.files)) {
+    const m = S.m[f.id]; if (!m || (m[0] !== 'm' && m[0] !== 's')) continue;
+    const t = by[m[1]] ||= { id: m[1], type: m[0], name: m[5], year: m[6], files: [], at: 0 };
+    t.files.push({ ...f, s: m[2], e: m[3] }); t.at = Math.max(t.at, f.at);
+  }
+  return Object.values(by).map(t => {
+    const x = S.meta[t.id] || {};
+    t.files.sort((a, b) => a.s - b.s || a.e - b.e || b.size - a.size);
+    return { genres: [], cast: [], eps: {}, text: '', ...x, ...t, name: x.name || t.name, year: x.year || t.year, poster: x.poster || (/^tt/.test(t.id) ? `https://images.metahub.space/poster/small/${t.id}/img` : ''), bg: x.bg || (/^tt/.test(t.id) ? `https://images.metahub.space/background/medium/${t.id}/img` : '') };
+  });
+}
+const titleOf = id => titles().find(t => t.id === id);
+const unmatched = () => Object.values(S.files).filter(f => !S.m[f.id]).sort((a, b) => b.at - a.at);
+const frac = f => { const p = S.p[f.id]; return !p ? 0 : p[3] ? 1 : p[1] ? p[0] / p[1] : 0; };
+const epName = (t, f) => t.eps?.[`${f.s}.${f.e}`]?.[0] || `Episode ${f.e}`;
+// What the Play button should start.
+function upNext(t) {
+  if (t.type === 'm') { const f = t.files.slice().sort((a, b) => (S.p[b.id]?.[2] || 0) - (S.p[a.id]?.[2] || 0))[0]; return { f, on: frac(f) > 0 && frac(f) < 1, at: S.p[f.id]?.[2] || 0 }; }
+  let i = -1, at = 0; t.files.forEach((f, k) => { const p = S.p[f.id]; if (p && p[2] > at) { at = p[2]; i = k; } });
+  if (i < 0) return { f: t.files.find(f => f.s > 0) || t.files[0], on: false, at: 0 };
+  if (frac(t.files[i]) < 1) return { f: t.files[i], on: true, at };
+  const cur = t.files[i], n = t.files.slice(i + 1).find(f => f.s !== cur.s || f.e !== cur.e);
+  return n ? { f: n, on: true, at } : { f: t.files[0], on: false, at: 0 };
+}
+const watching = ts => ts.map(t => ({ t, ...upNext(t) })).filter(x => x.on).sort((a, b) => b.at - a.at);
+
+/* ================= pieces ================= */
+const poster = (t, bar) => `<button class="poster" data-open="${esc(t.id)}" aria-label="${esc(t.name)}" style="--h:${hue(t.name)}"><span class="alt">${esc(t.name)}</span>${pic(t.poster) ? `<img loading="lazy" decoding="async" src="${pic(big(t.poster))}" alt="">` : ''}${bar ? `<div class="bar"><i style="width:${bar * 100}%"></i></div>` : ''}</button>`;
+const rail = (name, items, more) => items ? `<section class="row"><header><h3>${esc(name)}</h3>${more ? `<button data-tab="${more}">See all</button>` : ''}</header><div class="rail">${items}</div></section>` : '';
+const still = ({ t, f }) => {
+  const p = S.p[f.id], left = p && !p[3] ? p[1] - p[0] : 0, ep = t.type === 's';
+  return `<button class="still" data-play="${esc(f.id)}" style="--h:${hue(t.name)}"><img loading="lazy" src="${pic(ep && t.eps?.[`${f.s}.${f.e}`]?.[1] || t.bg)}" alt=""><span class="tag glass">${ico('play')}<b>${esc(t.name)}</b><small>${ep ? `S${f.s} E${f.e}${left ? ' · ' : ''}` : ''}${left ? mins(left) + ' left' : ep ? ' · Up next' : ''}</small>${left ? `<span class="bar"><i style="width:${frac(f) * 100}%"></i></span>` : ''}</span></button>`;
+};
+const logo = t => pic(t.logo) ? `<img class="logo" src="${pic(t.logo)}" alt="${esc(t.name)}">` : `<h2>${esc(t.name)}</h2>`;
+const facts = (...a) => `<div class="facts">${a.filter(Boolean).map(x => `<span>${esc(x)}</span>`).join('')}</div>`;
+const playLabel = (t, n) => (n.on && S.p[n.f.id] && !S.p[n.f.id][3] ? 'Resume' : 'Play') + (t.type === 's' ? ` S${n.f.s} E${n.f.e}` : '');
+let amb = ''; const ambient = u => { u = pic(u); if (u === amb) return; amb = u; $('#ambient').innerHTML = u ? `<img src="${u}" alt="">` : ''; };
+
+/* ================= screens ================= */
+let tab = 'home', genre = '', query = '', pages = {};
+const gear = `<button class="glass round" data-go="settings" aria-label="Settings">${ico('gear')}</button>`;
+function nudge() { const n = unmatched().length; return n ? `<button class="nudge glass" data-go="sort"><em>${n}</em><div><b>${n === 1 ? 'Video needs' : 'Videos need'} a cover</b><small>Tap to choose the movie or show</small></div>${ico('chev')}</button>` : ''; }
+const screens = {
+  home() {
+    const ts = titles(), on = watching(ts), fresh = ts.slice().sort((a, b) => b.at - a.at);
+    if (!ts.length) return `<div class="view"><div class="head"><h1>Matinee</h1>${gear}</div>${nudge()}<div class="empty">${syncing ? '<div class="spinner"></div><b>Looking through your Drive</b>Covers will appear here as they’re found.' : '<b>No movies yet</b>Add videos to your Google Drive and they’ll show up here.<br><button class="solid" data-go="refresh">Check again</button>'}</div></div>`;
+    const top = on[0]?.t || fresh[0], n = upNext(top);
+    ambient(top.poster);
+    const count = {}; ts.forEach(t => t.genres.forEach(g => (count[g] ||= []).push(t)));
+    const gs = Object.entries(count).filter(([, l]) => l.length > 3).sort((a, b) => b[1].length - a[1].length).slice(0, 5);
+    return `<div class="view"><div class="head over"><span class="mark">Matinee</span>${gear}</div>
+      <section class="hero"><div class="art"><img src="${pic(top.bg)}" alt=""></div>${logo(top)}
+      ${facts(top.type === 's' ? 'Show' : 'Movie', top.genres[0], top.year || '')}
+      <div class="acts"><button class="solid" data-play="${esc(n.f.id)}">${ico('play')}${playLabel(top, n)}</button><button class="cap glass" data-open="${esc(top.id)}">Details</button></div></section>
+      ${rail('Continue watching', on.slice(0, 15).map(still).join(''))}${nudge()}
+      ${rail('Recently added', fresh.slice(0, 18).map(t => poster(t)).join(''))}
+      ${rail('Movies', ts.filter(t => t.type === 'm').sort(az).slice(0, 18).map(t => poster(t)).join(''), 'movies')}
+      ${rail('Shows', ts.filter(t => t.type === 's').sort(az).slice(0, 18).map(t => poster(t)).join(''), 'shows')}
+      ${gs.map(([g, l]) => rail(g, l.slice(0, 18).map(t => poster(t)).join(''))).join('')}</div>`;
+  },
+  list(type) {
+    let ts = titles().filter(t => t.type === type).sort(az);
+    const gs = [...new Set(ts.flatMap(t => t.genres))].sort(); if (genre && !gs.includes(genre)) genre = '';
+    if (genre) ts = ts.filter(t => t.genres.includes(genre));
+    ambient(ts[0]?.poster);
+    return `<div class="view"><div class="head"><h1>${type === 'm' ? 'Movies' : 'Shows'}</h1>${gear}</div>
+      ${gs.length > 1 ? `<div class="chips"><button data-genre="" class="${genre ? '' : 'on'}">All</button>${gs.map(g => `<button data-genre="${esc(g)}" class="${g === genre ? 'on' : ''}">${esc(g)}</button>`).join('')}</div>` : ''}
+      ${ts.length ? `<div class="grid">${ts.map(t => poster(t, t.type === 'm' && frac(t.files[0]) < 1 && frac(t.files[0]))).join('')}</div>` : `<div class="empty"><b>Nothing here yet</b>${type === 'm' ? 'Movies' : 'Shows'} from your Drive will land here.</div>`}${nudge()}</div>`;
+  },
+  movies: () => screens.list('m'), shows: () => screens.list('s'),
+  search: () => `<div class="view"><div class="stick"><label class="field glass">${ico('search')}<input id="q" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" placeholder="Movies, shows, actors" value="${esc(query)}"><button data-clear aria-label="Clear" ${query ? '' : 'hidden'}>${ico('x')}</button></label></div><div id="hits">${hits()}</div></div>`,
+};
+const az = (a, b) => a.name.replace(/^(the|a|an) /i, '').localeCompare(b.name.replace(/^(the|a|an) /i, ''));
+function hits() {
+  const ts = titles(), q = norm(query);
+  if (!q) {
+    const by = {}; ts.forEach(t => t.genres.forEach(g => (by[g] ||= []).push(t)));
+    const used = new Set(), l = Object.entries(by).sort((a, b) => b[1].length - a[1].length).slice(0, 12);
+    return l.length ? `<div class="tiles">${l.map(([g, x]) => { const t = x.find(y => !used.has(y.id)) || x[0]; used.add(t.id); return `<button data-q="${esc(g)}" style="--h:${hue(g)}"><img loading="lazy" src="${pic(t.bg)}" alt=""><span>${esc(g)}</span></button>`; }).join('')}</div>` : '';
+  }
+  const w = q.split(' '), score = t => {
+    const n = norm(t.name);
+    if (n === q) return 9; if (n.startsWith(q)) return 8; if (w.every(x => (' ' + n).includes(' ' + x))) return 6; if (n.includes(q)) return 5;
+    if (t.genres.some(g => norm(g).startsWith(q))) return 3; if (t.cast.some(c => (' ' + norm(c)).includes(' ' + q))) return 3; if (q === String(t.year)) return 2;
+    return t.files.some(f => norm(f.name).includes(q)) ? 1 : 0;
+  };
+  const found = ts.map(t => [score(t), t]).filter(x => x[0]).sort((a, b) => b[0] - a[0] || az(a[1], b[1])).slice(0, 40).map(([, t]) => {
+    const who = t.cast.filter(c => (' ' + norm(c)).includes(' ' + q))[0];
+    return `<button class="hit" data-open="${esc(t.id)}"><span class="poster" style="--h:${hue(t.name)}"><span class="alt">${esc(t.name)}</span><img src="${pic(t.poster)}" alt=""></span><span><b>${esc(t.name)}</b><small>${esc([t.year, t.type === 's' ? 'Show' : 'Movie', who].filter(Boolean).join(' · '))}</small></span></button>`;
+  });
+  const eps = q.length > 2 ? ts.filter(t => t.type === 's').flatMap(t => t.files.filter(f => norm(t.eps?.[`${f.s}.${f.e}`]?.[0]).includes(q)).map(f => `<button class="hit" data-play="${esc(f.id)}"><span class="thumb"><img src="${pic(t.eps[`${f.s}.${f.e}`][1])}" alt=""></span><span><b>${esc(epName(t, f))}</b><small>${esc(t.name)} · S${f.s} E${f.e}</small></span></button>`)).slice(0, 12) : [];
+  const raw = unmatched().filter(f => norm(f.name).includes(q)).slice(0, 8).map(f => `<button class="hit" data-match="${esc(f.id)}"><span><b>${esc(f.name)}</b><small>Needs a cover</small></span></button>`);
+  return found.length + eps.length + raw.length ? found.join('') + (eps.length ? `<section class="row"><header><h3>Episodes</h3></header></section>${eps.join('')}` : '') + raw.join('') : `<div class="empty"><b>No match for “${esc(query)}”</b>Try part of the title or an actor’s name.</div>`;
+}
+let shown = '';
+function render(enter) {
+  if (!S.link && !local) { $('#bar').hidden = true; if ($('.welcome')) return; $('#page').innerHTML = welcome(); ambient(''); return; }
+  $('#bar').hidden = false;
+  if (tab === 'search' && !enter && $('#q')) { $('#hits').innerHTML = hits(); return; }
+  const h = screens[tab]();
+  if (h === shown && !enter) return;
+  const rails = enter ? [] : $$('#page .rail').map(r => r.scrollLeft);
+  shown = h; $('#page').innerHTML = h;
+  if (!enter) { $('#page .view').style.animation = 'none'; $$('#page .rail').forEach((r, i) => { r.scrollLeft = rails[i] || 0; }); }
+}
+function go(t, focus) {
+  if (t === tab && !focus) { scrollTo({ top: 0, behavior: 'smooth' }); return; }
+  pages[tab] = scrollY; tab = t; genre = ''; render(true); scrollTo(0, t === 'search' ? 0 : pages[t] || 0); drop();
+  if (t === 'search') $('#q').focus();
+}
+
+/* ---- the droplet ---- */
+const tabs = $('#tabs');
+function drop(x) {
+  const b = $(`[data-tab="${tab}"]`, tabs), d = $('#drop');
+  $$('#bar [data-tab]').forEach(e => e.setAttribute('aria-selected', e.dataset.tab === tab));
+  const w = tabs.firstElementChild.nextElementSibling.offsetWidth; d.style.width = w + 'px';
+  d.style.opacity = b || x !== undefined ? 1 : 0;
+  if (x !== undefined) d.style.transform = `translateX(${Math.max(1, Math.min(tabs.offsetWidth - w - 1, x - w / 2))}px) scale(1.12,1.06)`;
+  else if (b) d.style.transform = `translateX(${b.offsetLeft}px)`;
+}
+{
+  let from = null;
+  const at = e => e.clientX - tabs.getBoundingClientRect().left;
+  tabs.addEventListener('pointerdown', e => { from = e.clientX; tabs.setPointerCapture(e.pointerId); });
+  tabs.addEventListener('pointermove', e => { if (from === null) return; if (!tabs.classList.contains('held') && Math.abs(e.clientX - from) < 5) return; tabs.classList.add('held'); drop(at(e)); });
+  const end = e => { if (from === null) return; from = null; tabs.classList.remove('held'); if (e.type === 'pointercancel') return drop(); const bs = $$('button', tabs), i = Math.max(0, Math.min(2, Math.floor(at(e) / (tabs.offsetWidth / 3)))); go(bs[i].dataset.tab); drop(); };
+  tabs.addEventListener('pointerup', end); tabs.addEventListener('pointercancel', end);
+  tabs.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(e.target.closest('[data-tab]').dataset.tab); } });
+  addEventListener('scroll', () => { tabs.style.setProperty('--ang', (-52 + scrollY / 9) % 360 + 'deg'); }, { passive: true });
+  addEventListener('resize', () => drop());
+}
+
+/* ================= layers (work with the back swipe) ================= */
+const stack = [];
+function open(cls, html, wire) {
+  const el = document.createElement('div'); el.className = cls; el.innerHTML = html;
+  if (cls === 'scrim') { el.addEventListener('click', e => { if (e.target === el) back(); }); el.firstElementChild.setAttribute('role', 'dialog'); }
+  $('#layers').append(el); stack.push({ el }); history.pushState({ n: stack.length }, ''); document.body.style.overflow = 'hidden';
+  wire?.(el); return el;
+}
+const sheet = (title, sub, body, wire) => open('scrim', `<div class="sheet glass"><header><div><h2>${title}</h2>${sub ? `<p class="sub">${sub}</p>` : ''}</div><button data-back aria-label="Close">${ico('x')}</button></header>${body}</div>`, wire);
+let backP = null;
+const back = () => { if (!stack.length) return Promise.resolve(); const p = new Promise(r => { backP = r; }); history.back(); return p; };
+addEventListener('popstate', e => {
+  const n = e.state?.n || 0;
+  while (stack.length > n) { const x = stack.pop(); if (x.close) x.close(); else { x.el.classList.add('out'); setTimeout(() => x.el.remove(), 280); } }
+  if (!stack.length) { document.body.style.overflow = ''; render(); } else stack[stack.length - 1].draw?.();
+  backP?.(); backP = null;
+});
+
+/* ================= title page ================= */
+function openTitle(id) {
+  if (!titleOf(id)) return;
+  let season = null, full = false;
+  const el = open('layer title', '');
+  const draw = () => {
+    const t = titleOf(id); if (!t) { el.innerHTML = `<div class="tools"><div><button class="glass round" data-back aria-label="Back">${ico('left')}</button></div></div><div class="empty" style="padding-top:40vh"><b>This was moved</b></div>`; return; }
+    const n = upNext(t), show = t.type === 's', ss = [...new Set(t.files.map(f => f.s))]; season ??= n.f.s; if (!ss.includes(season)) season = ss[0];
+    const p = S.p[n.f.id], left = p && !p[3] ? mins(p[1] - p[0]) + ' left' : '';
+    const seen = new Set();
+    el.innerHTML = `<div class="wash"><img src="${pic(t.poster)}" alt=""></div>
+      <div class="tools"><div><button class="glass round" data-back aria-label="Back">${ico('left')}</button><button class="glass round" data-more aria-label="More">${ico('dots')}</button></div></div>
+      <section class="hero"><div class="art"><img src="${pic(t.bg)}" alt=""></div>${logo(t)}
+      ${facts(t.year || '', show ? `${ss.length} season${ss.length > 1 ? 's' : ''}` : t.run, t.rate && `IMDb ${t.rate}`, left)}
+      <div class="acts"><button class="solid" data-play="${esc(n.f.id)}">${ico('play')}${playLabel(t, n)}</button>${n.on && p && !p[3] ? `<button class="cap glass" data-play="${esc(n.f.id)}" data-zero>Start over</button>` : ''}</div></section>
+      <div class="blurb ${full ? '' : 'cut'}" data-full><p>${esc(t.text)}</p>${t.genres.length || t.cast.length ? `<small>${esc(t.genres.join(', '))}</small>${t.cast.length ? `<small>With ${esc(t.cast.slice(0, 4).join(', '))}</small>` : ''}` : ''}</div>
+      ${show ? `<section class="row">${ss.length > 1 ? `<div class="chips">${ss.map(s => `<button data-season="${s}" class="${s === season ? 'on' : ''}">${s ? 'Season ' + s : 'Specials'}</button>`).join('')}</div>` : `<header><h3>Episodes</h3></header>`}<div class="eps">${t.files.filter(f => f.s === season && !seen.has(f.e) && seen.add(f.e)).map(f => {
+        const x = t.eps?.[`${f.s}.${f.e}`] || [], q = S.p[f.id], z = frac(f);
+        return `<button class="ep" data-play="${esc(f.id)}"><span class="thumb"><img loading="lazy" src="${pic(x[1] || t.bg)}" alt="">${z > 0 && z < 1 ? `<span class="bar"><i style="width:${z * 100}%"></i></span>` : ''}</span><span><b>${f.e}. ${esc(epName(t, f))}</b><small>${z > 0 && z < 1 ? mins(q[1] - q[0]) + ' left' : q?.[1] || f.dur ? mins(q?.[1] || f.dur) : gb(f.size)}</small></span>${z === 1 ? ico('check') : ''}</button>`;
+      }).join('')}</div></section>` : t.files.length > 1 ? `<section class="files"><h3>Versions</h3>${t.files.map(f => `<button class="line" data-play="${esc(f.id)}"><span>${esc(f.name)}<small>${gb(f.size)}${f.h ? ` · ${f.h}p` : ''}</small></span>${ico('play')}</button>`).join('')}</section>` : ''}`;
+  };
+  stack[stack.length - 1].draw = draw; draw();
+  const t = titleOf(id); meta(t.type, id).then(() => { if (el.isConnected) draw(); });
+  el.addEventListener('click', async e => {
+    const s = e.target.closest('[data-season]'); if (s) { season = +s.dataset.season; const y = el.scrollTop; draw(); el.scrollTop = y; return; }
+    if (e.target.closest('[data-full]')) { full = !full; $('.blurb', el).classList.toggle('cut', !full); return; }
+    if (e.target.closest('[data-more]')) more(titleOf(id));
+  });
+}
+function more(t) {
+  const n = upNext(t), done = frac(n.f) === 1 || (t.type === 'm' && frac(t.files[0]) === 1);
+  sheet(esc(t.name), '', `<button class="line" data-a="seen"><span>${done ? 'Mark as not watched' : t.type === 's' ? `Mark S${n.f.s} E${n.f.e} as watched` : 'Mark as watched'}</span>${ico('check')}</button>
+    ${t.type === 's' ? `<button class="line" data-a="all"><span>Mark every episode as watched</span>${ico('check')}</button>` : ''}
+    <button class="line" data-a="fix"><span>${t.type === 's' ? 'Wrong show? Choose another' : 'Wrong movie? Choose another'}</span>${ico('chev')}</button>
+    <button class="line danger" data-a="hide"><span>Hide from Matinee<small>The file stays in your Drive</small></span></button>`, el => el.addEventListener('click', async e => {
+    const a = e.target.closest('[data-a]')?.dataset.a; if (!a) return;
+    const setP = (f, w) => { const p = S.p[f.id]; S.p[f.id] = [0, p?.[1] || f.dur || 0, Date.now(), w]; mark('p', f.id); };
+    if (a === 'seen') setP(t.type === 's' ? n.f : t.files[0], done ? 0 : 1);
+    if (a === 'all') { const now = Date.now(); t.files.forEach((f, i) => { setP(f, 1); S.p[f.id][2] = now + i; }); }
+    if (a === 'hide') { t.files.forEach(f => { S.m[f.id] = ['x', '', 0, 0, Date.now(), '', 0]; mark('m', f.id); }); await back(); await back(); toast('Hidden. Bring it back in Settings.'); return; }
+    await back(); if (a === 'fix') matchSheet(t.type === 's' ? n.f.id : t.files[0].id, t);
+  }));
+}
+
+/* ================= choosing what a file is ================= */
+function sortPage() {
+  const el = open('layer', ''), draw = () => {
+    const u = unmatched(), o = Object.values(S.files).filter(f => S.m[f.id]?.[0] === 'o');
+    const li = f => `<button class="line" data-match="${esc(f.id)}"><span>${esc(f.name)}<small>${esc([f.up?.[0], gb(f.size)].filter(Boolean).join(' · '))}</small></span>${ico('chev')}</button>`;
+    el.innerHTML = `<div class="tools"><div><button class="glass round" data-back aria-label="Back">${ico('left')}</button></div></div>
+      <div class="setup"><h1>Choose covers</h1><p>${u.length ? 'Tap a video and pick the movie or show it belongs to.' : 'Every video has a home.'}</p>${u.map(li).join('')}
+      ${o.length ? `<h3 style="margin:34px 0 4px">Clips and home videos</h3>${o.slice(0, 100).map(li).join('')}` : ''}</div>`;
+  };
+  stack[stack.length - 1].draw = draw; draw();
+}
+function matchSheet(fid, from) {
+  const f = S.files[fid]; if (!f) return;
+  const g = parse(f), cur = S.m[fid]; let type = from?.type || g.type, s = cur?.[2] || g.s || 1, e = cur?.[3] || g.e || 1, seq = 0, res = [];
+  // Other episodes that clearly belong with this one move together.
+  const mates = Object.values(S.files).filter(x => { if (x.id === fid) return false; if (from) return from.files.some(y => y.id === x.id); const m = S.m[x.id]; if (m && m[0] !== 'o') return false; const h = parse(x); return h.type === 's' && g.type === 's' && norm(h.title) === norm(g.title); });
+  let all = mates.length > 0;
+  sheet('What is this?', esc(f.name), `<div class="seg"><button data-type="m">Movie</button><button data-type="s">Show</button></div>
+    <label class="field">${ico('search')}<input id="mq" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" value="${esc(g.title)}" aria-label="Title"></label>
+    <div id="mshow"></div><div id="mres"></div>
+    <h3>Not listed?</h3><button class="line" data-own><span>Use this name without a cover</span></button><button class="line" data-hide><span>Hide this video</span></button>`, el => {
+    const box = $('#mres', el), inp = $('#mq', el);
+    const head = () => {
+      $$('[data-type]', el).forEach(b => b.classList.toggle('on', b.dataset.type === type));
+      $('#mshow', el).innerHTML = type === 's' ? `<div style="height:8px"></div>${[['Season', s, 's'], ['Episode', e, 'e']].map(([n, v, k]) => `<div class="step"><span>${n}</span><button data-n="${k}-" aria-label="${n} down">−</button><output>${v}</output><button data-n="${k}+" aria-label="${n} up">+</button></div>`).join('')}
+        ${mates.length ? `<button class="line" role="switch" aria-checked="${all}" data-all><span>Include ${mates.length} other episode${mates.length > 1 ? 's' : ''}</span><i class="toggle"></i></button>` : ''}` : '';
+    };
+    const find = async () => {
+      const me = ++seq; box.innerHTML = '<div class="spinner"></div>';
+      try {
+        let r = await lookup(type, inp.value); if (me !== seq) return;
+        res = r = r.slice(0, 18);
+        box.innerHTML = r.length ? `<div class="grid">${r.map((x, i) => `<button class="pick" data-i="${i}"><span class="poster" style="--h:${hue(x.name)}"><span class="alt">${esc(x.name)}</span><img src="${pic(x.poster)}" alt=""></span>${esc(x.name)}<br><small>${x.year || ''}</small></button>`).join('')}</div>` : '<p class="sub" style="padding:18px 2px">Nothing found. Try a shorter title.</p>';
+      } catch (x) { if (me === seq) box.innerHTML = `<p class="sub" style="padding:18px 2px">${esc(navigator.onLine === false ? 'You’re offline.' : 'Couldn’t reach the movie database. Try again in a moment.')}</p>`; }
+    };
+    const done = async hit => {
+      assign(f, type, hit, type === 's' ? s : 0, type === 's' ? e : 0);
+      if (type === 's' && all || from && from.type === 'm') for (const x of mates) { const h = parse(x), m = S.m[x.id]; assign(x, type, hit, type === 's' ? h.s ?? m?.[2] ?? s : 0, type === 's' ? h.e ?? m?.[3] ?? 1 : 0); }
+      meta(type, hit.id).then(() => { render(); stack[stack.length - 1]?.draw?.(); });
+      await back(); if (from) { await back(); openTitle(hit.id); }
+      toast(`Saved as ${hit.name}`);
+    };
+    let t; inp.addEventListener('input', () => { clearTimeout(t); t = setTimeout(find, 350); });
+    inp.addEventListener('keydown', k => { if (k.key === 'Enter') { inp.blur(); clearTimeout(t); find(); } });
+    el.addEventListener('click', async c => {
+      const q = x => c.target.closest(`[data-${x}]`); let b;
+      if (b = q('type')) { type = b.dataset.type; head(); find(); }
+      else if (b = q('n')) { const [k, d] = b.dataset.n; if (k === 's') s = Math.max(0, s + (d === '+' ? 1 : -1)); else e = Math.max(0, e + (d === '+' ? 1 : -1)); head(); }
+      else if (q('all')) { all = !all; head(); }
+      else if (b = q('i')) done(res[b.dataset.i]);
+      else if (q('own')) { const n = inp.value.trim() || g.title; done({ id: 'own:' + type + norm(n), name: n, year: g.year }); }
+      else if (q('hide')) { S.m[fid] = ['x', '', 0, 0, Date.now(), '', 0]; mark('m', fid); await back(); toast('Hidden. Bring it back in Settings.'); }
+    });
+    head(); find();
+  });
+}
+
+/* ================= first run and settings ================= */
+const welcome = () => `<div class="beam" aria-hidden="true"><i></i></div><div class="welcome"><div class="lens glass">${ico('play')}</div>
+  <h1>Your movies, on the big little screen</h1><p>Matinee plays the videos in your Google Drive, MKV included, and remembers your spot in every one.</p>
+  <button class="solid" data-go="setup">Connect Google Drive</button><button class="cap glass" data-go="file">Play a video on this phone</button></div>`;
+let script = ''; fetch('link.gs').then(r => r.ok ? r.text() : '').then(t => { script = t; }).catch(() => {});
+function setup() {
+  open('layer', `<div class="tools"><div><button class="glass round" data-back aria-label="Back">${ico('left')}</button></div></div><div class="setup"><h1>Connect Google Drive</h1>
+    <p>You make a tiny private link in your own Google account, once. It takes about 3 minutes and is easiest on a computer: open this page there too.</p><ol>
+    <li class="glass"><b>Paste the script</b><p>Open Google Apps Script and tap <q>New project</q>. Delete what’s in the box and paste this in, then save.</p>
+      <button class="solid" data-copy>${ico('copy')}Copy script</button> <a class="cap glass" href="https://script.google.com/home" target="_blank" rel="noopener">Open Apps Script</a></li>
+    <li class="glass"><b>Add Drive</b><p>On the left, tap <q>+</q> next to <q>Services</q>, choose <q>Google Drive API</q>, then <q>Add</q>.</p></li>
+    <li class="glass"><b>Deploy it</b><p>Tap <q>Deploy</q>, <q>New deployment</q>, then the gear and <q>Web app</q>. Set <q>Execute as</q> to <q>Me</q> and <q>Who has access</q> to <q>Anyone</q>. Tap <q>Deploy</q> and allow access.</p><p style="margin-top:8px">Google will say it hasn’t verified the app. That’s because you just made it. Tap <q>Advanced</q>, then <q>Go to</q> your project.</p></li>
+    <li class="glass"><b>Paste your link</b><p>Copy the <q>Web app URL</q> and paste it here. Treat it like a password: anyone who has it can view your Drive files.</p>
+      <label class="field"><input id="link" type="url" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://script.google.com/…" aria-label="Web app URL"></label><p class="bad" role="alert" hidden></p>
+      <button class="solid" data-connect>Connect</button></li></ol></div>`, el => el.addEventListener('click', async e => {
+    if (e.target.closest('[data-copy]')) { try { if (!script) script = await (await fetch('link.gs')).text(); await navigator.clipboard.writeText(script); toast('Script copied'); } catch { toast('Couldn’t copy. Try again.'); } }
+    const b = e.target.closest('[data-connect]'); if (!b) return;
+    const bad = $('.bad', el), fail = m => { bad.textContent = m; bad.hidden = false; b.disabled = false; b.textContent = 'Connect'; };
+    bad.hidden = true;
+    const link = ($('#link', el).value.match(/https:\/\/script\.google\.com\/(?:a\/[^/\s]+\/)?macros\/(?:u\/\d+\/)?s\/[\w-]+\/exec/) || [])[0];
+    if (!link) return fail('That doesn’t look right. The link starts with script.google.com and ends in /exec.');
+    b.disabled = true; b.textContent = 'Connecting…';
+    try {
+      const d = await askLink('token', link); if (!d.token) throw new LinkError('The link didn’t return access.');
+      tok = { t: d.token, at: Date.now() };
+      await drive('files?pageSize=1&fields=files(id)');
+      S.link = link; await put('link', link); navigator.storage?.persist?.().catch(() => {});
+      while (stack.length) await back();
+      tab = 'home'; sync(); render(true); drop(); scrollTo(0, 0);
+    } catch (x) { tok = null; fail(x.message); }
+  }));
+}
+function settings() {
+  const hid = Object.values(S.files).filter(f => S.m[f.id]?.[0] === 'x');
+  sheet('Settings', S.synced ? `${Object.keys(S.files).length} videos in your Drive` : '', `
+    <button class="line" data-a="refresh"><span>Check Drive for new videos</span>${ico('chev')}</button>
+    <button class="line" data-a="sort"><span>Choose covers</span>${ico('chev')}</button>
+    ${hid.length ? `<button class="line" data-a="unhide"><span>Bring back ${hid.length} hidden video${hid.length > 1 ? 's' : ''}</span>${ico('chev')}</button>` : ''}
+    <button class="line" data-a="file"><span>Play a video on this phone</span>${ico('chev')}</button>
+    ${S.link ? `<button class="line" data-a="copy"><span>Copy my link for another device<small>Keep it private</small></span>${ico('copy')}</button><button class="line danger" data-a="off"><span>Disconnect Google Drive</span></button>` : `<button class="line" data-a="setup"><span>Connect Google Drive</span>${ico('chev')}</button>`}`, el => {
+    let sure = false;
+    el.addEventListener('click', async e => {
+      const b = e.target.closest('[data-a]'), a = b?.dataset.a; if (!a) return;
+      if (a === 'copy') { await navigator.clipboard.writeText(S.link).then(() => toast('Link copied'), () => toast('Couldn’t copy')); return; }
+      if (a === 'off' && !sure) { sure = true; $('span', b).innerHTML = 'Tap again to disconnect<small>Your covers and spots stay saved in your link</small>'; return; }
+      if (a === 'file') { pickFile(); return; }
+      await back();
+      if (a === 'refresh') { S.tried = {}; toast('Checking your Drive'); sync(true); }
+      if (a === 'sort') sortPage(); if (a === 'setup') setup();
+      if (a === 'unhide') { hid.forEach(f => { S.m[f.id] = ['o', '', 0, 0, Date.now(), '', 0]; mark('m', f.id); }); sortPage(); }
+      if (a === 'off') { await push(); for (const k of KEYS) { S[k] = Array.isArray(S[k]) ? [] : typeof S[k] === 'object' ? {} : typeof S[k] === 'number' ? 0 : ''; await put(k, S[k]); } tok = null; shown = ''; render(true); }
+    });
+  });
+}
+let local = false;
+function pickFile() {
+  const i = document.createElement('input'); i.type = 'file'; i.accept = 'video/*,.mkv,.webm,.ts,.m2ts'; i.style.display = 'none'; document.body.append(i);
+  i.onchange = () => { const f = i.files[0]; i.remove(); if (f) play({ id: `local:${f.name}:${f.size}`, name: f.name, size: f.size, blob: f }); };
+  i.click();
+}
+
+/* ================= player ================= */
+const P = $('#player'), V = $('#video'); let E = null, now = null, hudT, noteT;
+const touchHud = keep => { P.classList.add('show'); clearTimeout(hudT); if (!keep) hudT = setTimeout(() => { if (!V.paused && !scrubbing) P.classList.remove('show'); }, 3200); };
+const note = (t, ms) => { $('#pnote').textContent = t; clearTimeout(noteT); if (ms) noteT = setTimeout(() => { $('#pnote').textContent = ''; }, ms); };
+function play(f, zero) {
+  if (!Engine.supported) return toast('Update to iOS 17.1 or later to play videos here', 5000);
+  E?.destroy(); savePos();
+  const t = S.m[f.id] ? titleOf(S.m[f.id][1]) : null; let next = null;
+  if (t?.type === 's') { const i = t.files.findIndex(x => x.id === f.id), c = t.files[i]; f = c; next = t.files.slice(i + 1).find(x => x.s !== c.s || x.e !== c.e) || null; }
+  now = { f, t, next, last: 0 };
+  if (P.hidden) { P.hidden = false; const el = P; stack.push({ el, close: shut }); history.pushState({ n: stack.length }, ''); document.body.style.overflow = 'hidden'; }
+  const name = t ? t.name : parse(f).title, sub = t?.type === 's' ? `S${f.s} E${f.e} · ${epName(t, f)}` : t?.year || '';
+  $('#ptitle').textContent = name; $('#psub').textContent = sub; $('#pnext').hidden = !next; $('#cues').innerHTML = ''; note('');
+  P.classList.add('busy'); P.classList.toggle('fill', !!S.prefs.fill); touchHud(true); tick();
+  const e = E = new Engine(V); e.prime(); V.playbackRate = S.prefs.speed || 1;
+  const p = S.p[f.id], start = zero || !p || p[3] ? 0 : Math.max(0, p[0] - 3);
+  e.addEventListener('error', x => { if (E === e) failed(x.detail); });
+  e.addEventListener('note', x => note(x.detail, 3500));
+  e.addEventListener('ready', () => { if (E === e) { pickSub(e); touchHud(); } });
+  e.open(f.blob ? blobStore(f.blob) : driveStore(f), { start, audioLang: S.prefs.audio || '' });
+  if (!f.blob) sideSubs(f, e);
+  if ('mediaSession' in navigator) {
+    navigator.mediaSession.metadata = new MediaMetadata({ title: t?.type === 's' ? epName(t, f) : name, artist: t?.type === 's' ? name : '', artwork: pic(t?.poster) ? [{ src: big(t.poster), sizes: '500x750' }] : [] });
+    const h = { play: () => V.play(), pause: () => V.pause(), seekbackward: () => hop(-10), seekforward: () => hop(10), seekto: x => { V.currentTime = x.seekTime; }, nexttrack: next ? () => play(next) : null };
+    for (const k in h) try { navigator.mediaSession.setActionHandler(k, h[k]); } catch {}
+  }
+}
+// Subtitle files sitting next to the video in Drive.
+async function sideSubs(f, e) {
+  const base = f.name.replace(/\.[^.]+$/, '').toLowerCase(), solo = Object.values(S.files).filter(x => x.dir === f.dir).length === 1;
+  for (const s of S.subs.filter(s => s.dir === f.dir && (solo || s.name.toLowerCase().startsWith(base))).slice(0, 6)) try {
+    const list = parseSubs(await (await drive(`files/${encodeURIComponent(s.id)}?alt=media&supportsAllDrives=true`)).arrayBuffer());
+    const tag = s.name.toLowerCase().replace(/\.(srt|vtt)$/, '').replace(base, '').replace(/^[._ -]+/, '');
+    if (E !== e || !list.length) continue;
+    const add = () => { e.subs.push({ id: s.id, lang: tag.slice(0, 3) || 'eng', name: tag.length > 3 ? tag : '', list }); pickSub(e); };
+    if (e.sb) add(); else e.addEventListener('ready', add, { once: true });
+  } catch {}
+}
+const two = l => ({ eng: 'en', spa: 'es', fre: 'fr', fra: 'fr', ger: 'de', deu: 'de', ita: 'it', por: 'pt', jpn: 'ja', kor: 'ko', chi: 'zh', zho: 'zh', rus: 'ru', ara: 'ar', hin: 'hi', dut: 'nl', nld: 'nl', swe: 'sv', pol: 'pl', tur: 'tr' }[l] || (l || '').split('-')[0]);
+const lang = l => { try { return !l || /^(und|mis|zxx)$/.test(l) ? '' : new Intl.DisplayNames(['en'], { type: 'language' }).of(two(l)); } catch { return ''; } };
+function pickSub(e) { if (e.sub) return; const w = S.prefs.sub; e.sub = w ? e.subs.find(s => two(s.lang) === w && !s.forced) || null : e.subs.find(s => s.forced && two(s.lang) === two(e.a?.lang)) || null; }
+function failed(e) {
+  console.warn(e); P.classList.remove('busy'); touchHud(true);
+  if (e instanceof PlayError || e.fatal || e instanceof LinkError) { note(e.message); return; }
+  note(navigator.onLine === false ? 'You’re offline. Tap play to try again.' : 'Lost the connection to Google Drive. Tap play to try again.'); now.lost = true;
+}
+function savePos() {
+  if (!now || !E || !isFinite(V.duration) || !V.duration || E.startAt || V.currentTime < 5) return;
+  const t = V.currentTime, d = V.duration, w = V.ended || d - t < Math.max(45, Math.min(d * .05, 420)) ? 1 : 0;
+  S.p[now.f.id] = [Math.round(t), Math.round(d), Date.now(), w]; mark('p', now.f.id);
+}
+function shut() { savePos(); push(); E?.destroy(); E = null; now = null; P.hidden = true; P.classList.remove('rot', 'show', 'playing', 'busy'); if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {}); if ('mediaSession' in navigator) navigator.mediaSession.metadata = null; }
+const hop = n => { if (!E?.sb) return; V.currentTime = Math.max(0, Math.min((V.duration || 0) - 1, V.currentTime + n)); touchHud(); tick(); };
+let scrubbing = false, scrubTo = 0;
+function tick() {
+  const d = isFinite(V.duration) && V.duration || E?.duration || 0, t = scrubbing ? scrubTo : E?.startAt || V.currentTime, k = d ? t / d * 100 : 0, s = $('#scrub');
+  $('.pos', s).style.width = k + '%'; $('.buf', s).style.width = (d && E?.pumped ? Math.min(100, Math.max(E.pumped, t) / d * 100) : 0) + '%'; $('b', s).style.left = k + '%'; $('b', s).textContent = clock(t);
+  $('#tnow').textContent = clock(t); $('#tleft').textContent = '-' + clock(d - t);
+  s.setAttribute('aria-valuemax', Math.round(d)); s.setAttribute('aria-valuenow', Math.round(t)); s.setAttribute('aria-valuetext', `${clock(t)} of ${clock(d)}`);
+}
+V.addEventListener('timeupdate', () => { tick(); if (now && Date.now() - now.last > 5000 && !V.paused) { now.last = Date.now(); savePos(); } if (now?.next && V.duration - V.currentTime < 25 && V.duration > 300 && !now.near) { now.near = true; touchHud(true); } });
+V.addEventListener('play', () => { P.classList.add('playing'); touchHud(); });
+V.addEventListener('pause', () => { P.classList.remove('playing'); savePos(); touchHud(true); });
+for (const n of ['waiting', 'seeking']) V.addEventListener(n, () => { if (E) P.classList.add('busy'); });
+for (const n of ['playing', 'canplay', 'seeked']) V.addEventListener(n, () => { if (V.readyState > 2) { P.classList.remove('busy'); if (n === 'playing') note(''); } });
+V.addEventListener('ended', () => { savePos(); if (now?.next) play(now.next); else back(); });
+V.addEventListener('error', () => { if (E && V.error && V.getAttribute('src')) failed(new PlayError('decode', 'This video can’t be played on this device.')); });
+let lastCue = ''; const cueLoop = () => { if (E?.sub || lastCue) { const h = E?.cue(V.currentTime) || ''; if (h !== lastCue) $('#cues').innerHTML = lastCue = h; } }; setInterval(cueLoop, 100);
+
+const acts = {
+  close: () => back(), back: () => hop(-10), fwd: () => hop(10), next: () => now?.next && play(now.next),
+  play() { if (now?.lost) { now.lost = false; note(''); P.classList.add('busy'); if (E.sb) E.retry(); else { play(now.f); return; } } V.paused ? V.play().catch(() => {}) : V.pause(); },
+  rotate() { const cs = getComputedStyle(document.documentElement); P.style.setProperty('--rt', cs.getPropertyValue('--st')); P.style.setProperty('--rb', cs.getPropertyValue('--sb')); P.classList.toggle('rot'); touchHud(); },
+  async pip() { try { if (V.webkitSetPresentationMode) V.webkitSetPresentationMode(V.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture'); else if (document.pictureInPictureElement) await document.exitPictureInPicture(); else await V.requestPictureInPicture(); } catch { note('Picture in picture isn’t available here', 2500); } },
+  options() {
+    if (!E) return;
+    const CH = { 1: 'Mono', 2: 'Stereo', 6: '5.1', 8: '7.1' };
+    const line = (k, v, on, a, b) => `<button class="line" data-k="${k}" data-v="${esc(v)}" ${on ? 'aria-current="true"' : ''}><span>${esc(a)}${b ? `<small>${esc(b)}</small>` : ''}</span>${on ? ico('check').replace('<svg', '<svg class="tick"') : ''}</button>`;
+    const draw = el => {
+      $('.opts', el).innerHTML = `<h3>Sound</h3>${E.audio.map((a, i) => line('audio', i, a === E.a, lang(a.lang) || `Track ${i + 1}`, [a.commentary && 'Commentary', a.name, CH[a.ch]].filter(Boolean).join(' · '))).join('') || '<p class="sub">No sound in this file</p>'}
+        <h3>Subtitles</h3>${line('sub', '', !E.sub, 'Off')}${E.subs.map(s => line('sub', s.id, s === E.sub, lang(s.lang) || s.lang || 'Subtitles', [s.name, s.forced && 'Forced'].filter(Boolean).join(' · '))).join('')}${!E.subs.length && E.mkv?.pictures ? '<p class="sub">This file only has picture subtitles, which can’t be shown. Put an .srt file with the same name next to it in Drive.</p>' : ''}
+        <h3>Speed</h3><div class="seg">${[0.75, 1, 1.25, 1.5, 2].map(x => `<button data-k="speed" data-v="${x}" class="${V.playbackRate === x ? 'on' : ''}">${x}×</button>`).join('')}</div>
+        <button class="line" role="switch" aria-checked="${P.classList.contains('fill')}" data-k="fill"><span>Fill the screen<small>Crops the edges to remove black bars</small></span><i class="toggle"></i></button>`;
+    };
+    sheet('Playback', '', '<div class="opts"></div>', el => {
+      draw(el);
+      el.addEventListener('click', e => {
+        const b = e.target.closest('[data-k]'); if (!b || !E) return; const { k, v } = b.dataset;
+        if (k === 'audio') { E.setAudio(+v); S.prefs.audio = E.audio[v].lang; }
+        if (k === 'sub') { E.sub = E.subs.find(s => s.id === v) || null; S.prefs.sub = E.sub ? two(E.sub.lang) : ''; }
+        if (k === 'speed') { V.playbackRate = V.defaultPlaybackRate = S.prefs.speed = +v; }
+        if (k === 'fill') S.prefs.fill = P.classList.toggle('fill');
+        save('prefs'); setTimeout(() => el.isConnected && E && draw(el), 30); draw(el);
+      });
+    });
+  },
+};
+// Tap shows controls; double tap on a side skips.
+let tapAt = 0, tapX = 0, tapT;
+P.addEventListener('click', e => {
+  const b = e.target.closest('[data-p]'); if (b) { acts[b.dataset.p](); return; }
+  if (e.target.closest('#scrub,.scrubbar')) return;
+  const r = P.classList.contains('rot'), x = r ? e.clientY / innerHeight : e.clientX / innerWidth, t = Date.now();
+  if (t - tapAt < 320 && Math.abs(x - tapX) < .2 && (x < .36 || x > .64)) { clearTimeout(tapT); hop(x < .5 ? -10 : 10); note(x < .5 ? 'Back 10 seconds' : 'Forward 10 seconds', 700); tapAt = t; return; }
+  tapAt = t; tapX = x; clearTimeout(tapT);
+  tapT = setTimeout(() => { if (P.classList.contains('show') && !V.paused) { P.classList.remove('show'); clearTimeout(hudT); } else touchHud(V.paused); }, P.classList.contains('show') ? 220 : 0);
+});
+{
+  const s = $('#scrub'), at = e => { const r = s.getBoundingClientRect(), k = P.classList.contains('rot') ? (e.clientY - r.top) / r.height : (e.clientX - r.left) / r.width; return Math.max(0, Math.min(1, k)) * ((V.duration || E?.duration || 1) - .5); };
+  s.addEventListener('pointerdown', e => { if (!E?.sb) return; scrubbing = true; s.setPointerCapture(e.pointerId); s.classList.add('on'); scrubTo = at(e); tick(); touchHud(true); });
+  s.addEventListener('pointermove', e => { if (scrubbing) { scrubTo = at(e); tick(); } });
+  const end = e => { if (!scrubbing) return; scrubbing = false; s.classList.remove('on'); if (e.type === 'pointerup') { E.startAt = 0; V.currentTime = scrubTo; } tick(); touchHud(V.paused); };
+  s.addEventListener('pointerup', end); s.addEventListener('pointercancel', end);
+}
+addEventListener('keydown', e => {
+  if (P.hidden || e.target.matches('input') || $('.scrim')) return;
+  const k = { ' ': 'play', ArrowLeft: 'back', ArrowRight: 'fwd', Escape: 'close' }[e.key]; if (k) { e.preventDefault(); acts[k](); }
+});
+
+/* ================= taps ================= */
+document.addEventListener('click', e => {
+  const q = a => e.target.closest(`[data-${a}]`); let b;
+  if (e.target.closest('#tabs')) return;
+  if (q('back')) back();
+  else if (b = q('play')) { if (S.files[b.dataset.play]) play(S.files[b.dataset.play], b.hasAttribute('data-zero')); }
+  else if (b = q('open')) openTitle(b.dataset.open);
+  else if (b = q('match')) matchSheet(b.dataset.match);
+  else if (b = q('tab')) go(b.dataset.tab);
+  else if (b = q('genre')) { genre = b.dataset.genre; const x = $('.chips').scrollLeft; render(true); $('#page .view').style.animation = 'none'; $('.chips').scrollLeft = x; }
+  else if (b = q('q')) { query = b.dataset.q; render(true); }
+  else if (q('clear')) { query = ''; render(true); $('#q').focus(); }
+  else if (b = q('go')) ({ settings, setup, sort: sortPage, file: pickFile, refresh: () => { sync(true); render(); } })[b.dataset.go]?.();
+});
+document.addEventListener('input', e => { if (e.target.id !== 'q') return; query = e.target.value; $('[data-clear]').hidden = !query; $('#hits').innerHTML = hits(); });
+document.addEventListener('keydown', e => { if (e.target.id === 'q' && e.key === 'Enter') e.target.blur(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { savePos(); push(true); } else if (S.link && !E && Date.now() - S.synced > 10 * 6e4) sync(); });
+addEventListener('pagehide', () => { savePos(); push(true); });
+
+/* ================= start ================= */
+history.replaceState({ n: 0 }, '');
+for (const k of KEYS) { const v = await get(k); if (v !== undefined) S[k] = v; }
+render(true); drop(); requestAnimationFrame(() => drop());
+sync();
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
