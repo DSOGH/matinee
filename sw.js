@@ -1,7 +1,7 @@
 // Keeps one complete copy of the app so it opens instantly.
 // When asked, it compares that copy with the website and swaps in the new one as a set.
 // It only stores the app's own files. Your library and settings are kept elsewhere.
-const LIVE = 'matinee-live';
+const LIVE = 'matinee-live';   // kept from the old name so updates carry over
 const CODE = ['./', 'style.css', 'app.js', 'engine.js', 'link.gs', 'manifest.webmanifest'];
 const REST = ['vendor/mediabunny.js', 'icons/icon-180.png'];
 const grab = async f => {
@@ -12,7 +12,7 @@ const grab = async f => {
 };
 async function download() {
   const all = await Promise.all([...CODE, ...REST].map(async f => [f, await grab(f)]));
-  if (!(await all[0][1].clone().text()).includes('<title>Matinee')) throw new Error('not the app');
+  if (!(await all[0][1].clone().text()).includes('flicks-app')) throw new Error('not the app');
   return all;
 }
 async function store(all) { const c = await caches.open(LIVE); await Promise.all(all.map(([f, r]) => c.put(f, r))); }

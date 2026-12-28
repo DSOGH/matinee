@@ -1,4 +1,4 @@
-# Matinee
+# Flicks
 
 A liquid glass movie player for the videos in your Google Drive, made for the iPhone home screen (iOS 17.1 or later).
 
@@ -24,5 +24,9 @@ Keep the IndexedDB name `matinee`, its `kv` store and the shapes of `m` and `p` 
 
 ## How it works
 `engine.js` reads the file in small pieces, takes the video and sound out of the MKV unchanged and hands them to Safari as fragmented MP4. DTS and TrueHD sound is decoded on the phone and folded to stereo. `link.gs` is the script you paste into your own Google account.
+
+The full-screen handling on iPhone Duo follows measurements shared by [iphone-duo-pwa-fix](https://github.com/dexedrne/iphone-duo-pwa-fix) and [coder/xum](https://github.com/coder/xum/pull/7976).
+
+The app used to be called Matinee, and its address and stored data still use that name on purpose.
 
 Built on [Mediabunny](https://mediabunny.dev) (MPL-2.0, in `vendor/`). Titles and covers come from Cinemeta.

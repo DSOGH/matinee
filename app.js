@@ -16,7 +16,7 @@ let tt; const toast = (t, ms = 2600) => { const e = $('#toast'); e.textContent =
 document.addEventListener('error', e => { if (e.target.tagName === 'IMG') { e.target.dispatchEvent(new Event('gone')); e.target.parentElement?.classList.add('noimg'); if (e.target.classList.contains('logo')) e.target.outerHTML = `<h2>${esc(e.target.alt)}</h2>`; } }, true);
 
 /* ================= saved on this phone ================= */
-const db = new Promise(r => { try { const q = indexedDB.open('matinee', 1); q.onupgradeneeded = () => q.result.createObjectStore('kv'); q.onsuccess = () => r(q.result); q.onerror = () => r(null); } catch { r(null); } });
+const db = new Promise(r => { try { const q = indexedDB.open('matinee', 1 /* old name kept: renaming it would lose everything saved */); q.onupgradeneeded = () => q.result.createObjectStore('kv'); q.onsuccess = () => r(q.result); q.onerror = () => r(null); } catch { r(null); } });
 const get = async k => { const d = await db; return d && new Promise(r => { const q = d.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => r(q.result); q.onerror = () => r(); }); };
 const put = async (k, v) => { const d = await db; return d && new Promise(r => { try { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = t.onerror = t.onabort = () => r(); } catch { r(); } }); };
 
@@ -68,6 +68,10 @@ async function listAll(q, fields) {
   return out;
 }
 
+// Sound, subtitle, speed and fill choices ride along with the watch spots.
+const PREF = '~prefs';
+function savePrefs() { S.prefs.at = Date.now(); save('prefs'); S.p[PREF] = [S.prefs, 0, S.prefs.at, 0]; mark('p', PREF); }
+function takePrefs() { const p = S.p[PREF]; if (p && p[2] > (S.prefs.at || 0) && p[0] && typeof p[0] === 'object') { S.prefs = { ...p[0], at: p[2] }; save('prefs'); } }
 let syncing = false;
 async function sync(loud) {
   if (!S.link || syncing) return;
@@ -88,6 +92,7 @@ async function sync(loud) {
     }
     S.files = next; S.synced = Date.now();
     if (cloud) for (const [k, t] of [['m', 4], ['p', 2]]) for (const id in cloud[k] || {}) if (!S[k][id] || cloud[k][id][t] > S[k][id][t]) S[k][id] = cloud[k][id];
+    takePrefs();
     ['files', 'subs', 'm', 'p', 'synced'].forEach(save);
     render(); await autoMatch(); await fillMeta();
     if (loud) toast('Your library is up to date');
@@ -226,12 +231,12 @@ function nudge() { const n = unmatched().length; return n ? `<button class="nudg
 const screens = {
   home() {
     const ts = titles(), on = watching(ts), fresh = ts.slice().sort((a, b) => b.at - a.at);
-    if (!ts.length) return `<div class="view"><div class="head"><h1>Matinee</h1>${gear}</div>${nudge()}<div class="empty">${syncing ? '<div class="spinner"></div><b>Looking through your Drive</b>Covers will appear here as they’re found.' : '<b>No movies yet</b>Add videos to your Google Drive and they’ll show up here.<br><button class="solid" data-go="refresh">Check again</button>'}</div></div>`;
+    if (!ts.length) return `<div class="view"><div class="head"><h1>Flicks</h1>${gear}</div>${nudge()}<div class="empty">${syncing ? '<div class="spinner"></div><b>Looking through your Drive</b>Covers will appear here as they’re found.' : '<b>No movies yet</b>Add videos to your Google Drive and they’ll show up here.<br><button class="solid" data-go="refresh">Check again</button>'}</div></div>`;
     const top = on[0]?.t || fresh[0], n = upNext(top);
     ambient(top.poster);
     const count = {}; ts.forEach(t => t.genres.forEach(g => (count[g] ||= []).push(t)));
     const gs = Object.entries(count).filter(([, l]) => l.length > 3).sort((a, b) => b[1].length - a[1].length).slice(0, 5);
-    return `<div class="view"><div class="head over"><span class="mark">Matinee</span>${gear}</div>
+    return `<div class="view"><div class="head over"><span class="mark">Flicks</span>${gear}</div>
       <section class="hero"><div class="art"><img src="${pic(top.bg)}" alt=""></div>${logo(top)}
       ${facts(top.type === 's' ? 'Show' : 'Movie', top.genres[0], top.year || '')}
       <div class="acts"><button class="solid" data-play="${esc(n.f.id)}">${ico('play')}${playLabel(top, n)}</button><button class="cap glass" data-open="${esc(top.id)}">Details</button></div></section>
@@ -389,7 +394,7 @@ function more(t) {
   sheet(esc(t.name), '', `<button class="line" data-a="seen"><span>${done ? 'Mark as not watched' : t.type === 's' ? `Mark S${n.f.s} E${n.f.e} as watched` : 'Mark as watched'}</span>${ico('check')}</button>
     ${t.type === 's' ? `<button class="line" data-a="all"><span>Mark every episode as watched</span>${ico('check')}</button>` : ''}
     <button class="line" data-a="fix"><span>${t.type === 's' ? 'Wrong show? Choose another' : 'Wrong movie? Choose another'}</span>${ico('chev')}</button>
-    <button class="line danger" data-a="hide"><span>Hide from Matinee<small>The file stays in your Drive</small></span></button>`, el => el.addEventListener('click', async e => {
+    <button class="line danger" data-a="hide"><span>Hide from Flicks<small>The file stays in your Drive</small></span></button>`, el => el.addEventListener('click', async e => {
     const a = e.target.closest('[data-a]')?.dataset.a; if (!a) return;
     const setP = (f, w) => { const p = S.p[f.id]; S.p[f.id] = [0, p?.[1] || f.dur || 0, Date.now(), w]; mark('p', f.id); };
     if (a === 'seen') setP(t.type === 's' ? n.f : t.files[0], done ? 0 : 1);
@@ -458,8 +463,9 @@ function matchSheet(fid, from) {
 
 /* ================= first run and settings ================= */
 const welcome = () => `<div class="beam" aria-hidden="true"><i></i></div><div class="welcome"><div class="lens glass">${ico('play')}</div>
-  <h1>Your movies, on the big little screen</h1><p>Matinee plays the videos in your Google Drive, MKV included, and remembers your spot in every one.</p>
-  <button class="solid" data-go="setup">Connect Google Drive</button><button class="cap glass" data-go="file">Play a video on this phone</button></div>`;
+  <h1>Your movies, on the big little screen</h1><p>Flicks plays the videos in your Google Drive, MKV included, and remembers your spot in every one.</p>
+  <button class="solid" data-go="setup">Connect Google Drive</button><button class="cap glass" data-go="file">Play a video on this phone</button>
+  <button class="quiet" data-go="relink">I already have a link</button></div>`;
 let script = ''; fetch('link.gs').then(r => r.ok ? r.text() : '').then(t => { script = t; }).catch(() => {});
 function setup() {
   open('layer', `<div class="tools"><div><button class="glass round" data-back aria-label="Back">${ico('left')}</button></div></div><div class="setup"><h1>Connect Google Drive</h1>
@@ -499,7 +505,7 @@ function settings() {
     let sure = false;
     el.addEventListener('click', async e => {
       const b = e.target.closest('[data-a]'), a = b?.dataset.a; if (!a) return;
-      if (a === 'copy') { await navigator.clipboard.writeText(S.link).then(() => toast('Link copied'), () => toast('Couldn’t copy')); return; }
+      if (a === 'copy') { push(); await navigator.clipboard.writeText(S.link).then(() => toast('Link copied'), () => toast('Couldn’t copy')); return; }
       if (a === 'off' && !sure) { sure = true; $('span', b).innerHTML = 'Tap again to disconnect<small>Your covers and spots stay saved in your link</small>'; return; }
       if (a === 'file') { pickFile(); return; }
       await back();
@@ -517,8 +523,49 @@ function pickFile() {
   i.click();
 }
 
+/* ================= whole screen on iPhone Duo =================
+   iOS lays Home Screen apps out beside the Duo's status strip (84 points), which leaves movies a
+   black bar on that side. While a movie is open we ask for the full screen size instead. It is
+   checked after asking, and put back if iOS doesn't go along. Newer iOS versions that already give
+   the full width don't match any size below, so nothing happens there.
+   iOS ignores taps in the strip, so buttons stay out of it and only the picture goes under. */
+const Edge = (() => {
+  const tag = $('meta[name=viewport]'), usual = tag.content, root = document.documentElement;
+  const app = navigator.standalone === true || matchMedia('(display-mode: standalone)').matches;
+  let on = false, want = false, sig = '', t, quiet = 0;
+  const size = () => {
+    if (!app || Math.round(devicePixelRatio) !== 3 || Math.abs((visualViewport?.scale || 1) - 1) > .02) return null;
+    const w = Math.round(innerWidth), h = Math.round(innerHeight), near = (a, b) => Math.abs(a - b) <= 3;
+    if (near(w, 382) && h > 590 && h < 690) return [466, 678];
+    if (near(w, 594) && h > 380 && h < 480 && screen.orientation?.type !== 'landscape-primary') return [678, 466];
+    if (near(w, 867) && h > 575 && h < 680) return [951, 669];
+    return null;
+  };
+  const now = () => `${Math.round(innerWidth)}x${Math.round(innerHeight)} ${screen.orientation?.type || ''}`;
+  const undo = () => { if (!on) return; on = false; quiet = Date.now() + 250; tag.content = usual; root.classList.remove('edge'); for (const k of ['--sr', '--ew', '--eh']) root.style.removeProperty(k); turnVars(); };
+  const fit = async () => {
+    if (!want || on) return;
+    const s = size(); if (!s) return;
+    on = true; quiet = Date.now() + 900;
+    tag.content = `width=${s[0]}, height=${s[1]}, initial-scale=1, minimum-scale=1, maximum-scale=1, viewport-fit=cover`;
+    for (let i = 0; i < 8; i++) { await wait(60); if (!on) return; if (Math.abs(root.getBoundingClientRect().width - s[0]) < 3) break; }
+    if (!on) return;
+    if (Math.abs(root.getBoundingClientRect().width - s[0]) >= 3) { undo(); return; }
+    root.style.setProperty('--sr', 'max(84px, env(safe-area-inset-right, 0px))'); root.style.setProperty('--ew', s[0] + 'px'); root.style.setProperty('--eh', s[1] + 'px');
+    root.classList.add('edge'); scrollTo(0, scrollY); turnVars(); sig = now(); quiet = Date.now() + 150;
+    setTimeout(() => { if (on && now() !== sig) again(true); }, 500);   // folded again while we were asking
+  };
+  // Folding, turning or coming back: go to the normal size, let it settle, then ask again.
+  const again = force => { if (!want || (!force && (Date.now() < quiet || (on && now() === sig)))) return; undo(); clearTimeout(t); t = setTimeout(fit, 550); };
+  addEventListener('resize', () => again()); visualViewport?.addEventListener('resize', () => again());
+  addEventListener('orientationchange', () => again(true)); addEventListener('pageshow', e => e.persisted && again(true));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) again(true); });
+  return { open() { if (want) return; want = true; clearTimeout(t); t = setTimeout(fit, 350); }, close() { want = false; clearTimeout(t); undo(); } };
+})();
+
 /* ================= player ================= */
 const P = $('#player'), V = $('#video'); let E = null, now = null, hudT, noteT;
+function turnVars() { const cs = getComputedStyle(document.documentElement); for (const [k, v] of [['--rt', '--st'], ['--rb', '--sb'], ['--rr', '--sr'], ['--rl', '--sl']]) $('#player').style.setProperty(k, cs.getPropertyValue(v)); }
 const touchHud = keep => { P.classList.add('show'); clearTimeout(hudT); if (!keep) hudT = setTimeout(() => { if (!V.paused && !scrubbing) P.classList.remove('show'); }, 3200); };
 const note = (t, ms) => { $('#pnote').textContent = t; clearTimeout(noteT); if (ms) noteT = setTimeout(() => { $('#pnote').textContent = ''; }, ms); };
 function play(f, zero) {
@@ -528,6 +575,7 @@ function play(f, zero) {
   if (t?.type === 's') { const i = t.files.findIndex(x => x.id === f.id), c = t.files[i]; f = c; next = t.files.slice(i + 1).find(x => x.s !== c.s || x.e !== c.e) || null; }
   now = { f, t, next, last: 0 };
   if (P.hidden) { P.hidden = false; const el = P; stack.push({ el, close: shut }); history.pushState({ n: stack.length }, ''); document.body.style.overflow = 'hidden'; }
+  Edge.open();
   const name = t ? t.name : parse(f).title, sub = t?.type === 's' ? `S${f.s} E${f.e} · ${epName(t, f)}` : t?.year || '';
   $('#ptitle').textContent = name; $('#psub').textContent = sub; $('#pnext').hidden = !next; $('#cues').innerHTML = ''; note('');
   P.classList.add('busy'); P.classList.toggle('fill', !!S.prefs.fill); touchHud(true); tick();
@@ -568,7 +616,7 @@ function savePos() {
   const t = V.currentTime, d = V.duration, w = V.ended || d - t < Math.max(45, Math.min(d * .05, 420)) ? 1 : 0;
   S.p[now.f.id] = [Math.round(t), Math.round(d), Date.now(), w]; mark('p', now.f.id);
 }
-function shut() { savePos(); push(); E?.destroy(); E = null; now = null; P.hidden = true; P.classList.remove('rot', 'show', 'playing', 'busy'); if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {}); if ('mediaSession' in navigator) navigator.mediaSession.metadata = null; }
+function shut() { Edge.close(); savePos(); push(); E?.destroy(); E = null; now = null; P.hidden = true; P.classList.remove('rot', 'show', 'playing', 'busy'); if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {}); if ('mediaSession' in navigator) navigator.mediaSession.metadata = null; }
 const hop = n => { if (!E?.sb) return; V.currentTime = Math.max(0, Math.min((V.duration || 0) - 1, V.currentTime + n)); touchHud(); tick(); };
 let scrubbing = false, scrubTo = 0;
 function tick() {
@@ -589,7 +637,7 @@ let lastCue = ''; const cueLoop = () => { if (E?.sub || lastCue) { const h = E?.
 const acts = {
   close: () => back(), back: () => hop(-10), fwd: () => hop(10), next: () => now?.next && play(now.next),
   play() { if (now?.lost) { now.lost = false; note(''); P.classList.add('busy'); if (E.sb) E.retry(); else { play(now.f); return; } } V.paused ? V.play().catch(() => {}) : V.pause(); },
-  rotate() { const cs = getComputedStyle(document.documentElement); for (const [k, v] of [['--rt', '--st'], ['--rb', '--sb'], ['--rr', '--sr'], ['--rl', '--sl']]) P.style.setProperty(k, cs.getPropertyValue(v)); P.classList.toggle('rot'); touchHud(); },
+  rotate() { turnVars(); P.classList.toggle('rot'); touchHud(); },
   async pip() { try { if (V.webkitSetPresentationMode) V.webkitSetPresentationMode(V.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture'); else if (document.pictureInPictureElement) await document.exitPictureInPicture(); else await V.requestPictureInPicture(); } catch { note('Picture in picture isn’t available here', 2500); } },
   options() {
     if (!E) return;
@@ -609,7 +657,7 @@ const acts = {
         if (k === 'sub') { E.sub = E.subs.find(s => s.id === v) || null; S.prefs.sub = E.sub ? two(E.sub.lang) : ''; }
         if (k === 'speed') { V.playbackRate = V.defaultPlaybackRate = S.prefs.speed = +v; }
         if (k === 'fill') S.prefs.fill = P.classList.toggle('fill');
-        save('prefs'); setTimeout(() => el.isConnected && E && draw(el), 30); draw(el);
+        savePrefs(); setTimeout(() => el.isConnected && E && draw(el), 30); draw(el);
       });
     });
   },
@@ -619,7 +667,7 @@ let tapAt = 0, tapX = 0, tapT;
 P.addEventListener('click', e => {
   const b = e.target.closest('[data-p]'); if (b) { acts[b.dataset.p](); return; }
   if (e.target.closest('#scrub,.scrubbar')) return;
-  const r = P.classList.contains('rot'), x = r ? e.clientY / innerHeight : e.clientX / innerWidth, t = Date.now();
+  const box = P.getBoundingClientRect(), r = P.classList.contains('rot'), x = r ? e.clientY / box.height : e.clientX / box.width, t = Date.now();
   if (t - tapAt < 320 && Math.abs(x - tapX) < .2 && (x < .36 || x > .64)) { clearTimeout(tapT); hop(x < .5 ? -10 : 10); note(x < .5 ? 'Back 10 seconds' : 'Forward 10 seconds', 700); tapAt = t; return; }
   tapAt = t; tapX = x; clearTimeout(tapT);
   tapT = setTimeout(() => { if (P.classList.contains('show') && !V.paused) { P.classList.remove('show'); clearTimeout(hudT); } else touchHud(V.paused); }, P.classList.contains('show') ? 220 : 0);
@@ -648,7 +696,7 @@ document.addEventListener('click', e => {
   else if (b = q('genre')) { genre = b.dataset.genre; const x = $('.chips').scrollLeft; render(true); $('#page .view').style.animation = 'none'; $('.chips').scrollLeft = x; }
   else if (b = q('q')) { query = b.dataset.q; render(true); }
   else if (q('clear')) { query = ''; render(true); $('#q').focus(); }
-  else if (b = q('go')) ({ settings, setup, sort: sortPage, file: pickFile, refresh: () => { sync(true); render(); } })[b.dataset.go]?.();
+  else if (b = q('go')) ({ settings, setup, relink: () => { setup(); const i = $('#link'); i.scrollIntoView({ block: 'center' }); i.focus({ preventScroll: true }); }, sort: sortPage, file: pickFile, refresh: () => { sync(true); render(); } })[b.dataset.go]?.();
 });
 document.addEventListener('input', e => { if (e.target.id !== 'q') return; query = e.target.value; $('[data-clear]').hidden = !query; $('#hits').innerHTML = hits(); });
 document.addEventListener('keydown', e => { if (e.target.id === 'q' && e.key === 'Enter') e.target.blur(); });
@@ -685,7 +733,8 @@ history.replaceState({ n: 0 }, ''); history.scrollRestoration = 'manual';
 for (const k of KEYS) { const v = await get(k); if (v !== undefined && v !== null && typeof v === typeof S[k]) S[k] = v; }
 let was = null; try { was = JSON.parse(sessionStorage.getItem('ui')); sessionStorage.removeItem('ui'); } catch {}
 if (was && screens[was.tab]) ({ tab, genre, query } = was);
+if (S.link && !S.prefs.at && Object.keys(S.prefs).length) savePrefs();
 render(true); drop(); requestAnimationFrame(() => drop());
-if (was) { scrollTo(0, was.y); if (was.title) { openTitle(was.title); if (stack.length) stack[stack.length - 1].el.scrollTop = was.ty; } toast('Matinee was updated'); }
+if (was) { scrollTo(0, was.y); if (was.title) { openTitle(was.title); if (stack.length) stack[stack.length - 1].el.scrollTop = was.ty; } toast('Flicks was updated'); }
 sync();
 if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(() => navigator.serviceWorker.ready).then(() => setTimeout(checkUpdate, 1500)).catch(() => {});

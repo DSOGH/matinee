@@ -1,11 +1,11 @@
-// Matinee link: lets your Matinee app see your Google Drive.
+// Flicks link: lets your Flicks app see your Google Drive.
 // It can only READ your files. It also keeps your watch spots so every device matches.
 
 function doGet(e) {
   var a = e && e.parameter && e.parameter.a;
   if (a === 'token') return out_({ token: ScriptApp.getOAuthToken() });
   if (a === 'load') return out_({ m: read_('m'), p: read_('p') });
-  return ContentService.createTextOutput('Your Matinee link works. Copy this page\'s address and paste it into the app.');
+  return ContentService.createTextOutput('Your Flicks link works. Copy this page\'s address and paste it into the app.');
 }
 
 function doPost(e) {
