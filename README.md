@@ -14,6 +14,14 @@ A liquid glass movie player for the videos in your Google Drive, made for the iP
 
 The app walks you through connecting Google Drive. Your Drive link is stored only on your phone, never in this repo.
 
+## iPhone Duo
+The layout follows the screen as you fold and unfold, and playback carries on. Open sideways, a show has its story on the left page and episodes on the right. Upright, the picture takes the top half and the controls the bottom half.
+
+## Updates
+Push to `main` and every installed copy refreshes itself: on launch, when you come back to it, or within about 10 minutes. It waits until nothing is playing. Spots, covers and settings are stored separately on the phone, so updates don't touch them.
+
+Keep the IndexedDB name `matinee`, its `kv` store and the shapes of `m` and `p` in `app.js` the same, or convert old data when changing them.
+
 ## How it works
 `engine.js` reads the file in small pieces, takes the video and sound out of the MKV unchanged and hands them to Safari as fragmented MP4. DTS and TrueHD sound is decoded on the phone and folded to stereo. `link.gs` is the script you paste into your own Google account.
 

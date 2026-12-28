@@ -18,7 +18,7 @@ document.addEventListener('error', e => { if (e.target.tagName === 'IMG') { e.ta
 /* ================= saved on this phone ================= */
 const db = new Promise(r => { try { const q = indexedDB.open('matinee', 1); q.onupgradeneeded = () => q.result.createObjectStore('kv'); q.onsuccess = () => r(q.result); q.onerror = () => r(null); } catch { r(null); } });
 const get = async k => { const d = await db; return d && new Promise(r => { const q = d.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => r(q.result); q.onerror = () => r(); }); };
-const put = async (k, v) => { const d = await db; if (d) try { d.transaction('kv', 'readwrite').objectStore('kv').put(v, k); } catch {} };
+const put = async (k, v) => { const d = await db; return d && new Promise(r => { try { const t = d.transaction('kv', 'readwrite'); t.objectStore('kv').put(v, k); t.oncomplete = t.onerror = t.onabort = () => r(); } catch { r(); } }); };
 
 // m: file -> [type, titleId, season, episode, changed, name, year]   type: m movie, s show, x hidden, o other
 // p: file -> [position, length, changed, watched]
@@ -311,7 +311,29 @@ function drop(x) {
   tabs.addEventListener('pointerup', end); tabs.addEventListener('pointercancel', end);
   tabs.addEventListener('keydown', e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); go(e.target.closest('[data-tab]').dataset.tab); } });
   addEventListener('scroll', () => { tabs.style.setProperty('--ang', (-52 + scrollY / 9) % 360 + 'deg'); }, { passive: true });
-  addEventListener('resize', () => drop());
+}
+
+/* ---- folding and unfolding: stay on the same spot, never reload ---- */
+{
+  let wide = innerWidth, seen = null, busy = 0;
+  const scroller = () => { for (let i = stack.length; i--;) if (stack[i].el.classList.contains('layer')) return stack[i].el; return document.scrollingElement; };
+  const remember = () => {
+    if (busy || innerWidth !== wide) return;
+    const box = scroller(), y = innerHeight * .3;
+    if (box.scrollTop < 40) { seen = { box, top: true }; return; }
+    let best = null, d = 1e9;
+    for (const el of box.querySelectorAll('.hero,.row,.grid>*,.ep,.hit,.line')) { const r = el.getBoundingClientRect(); if (!r.height || r.bottom < 0 || r.top > innerHeight) continue; const k = Math.abs(r.top - y); if (k < d) { d = k; best = el; } }
+    seen = best && { box, el: best, at: best.getBoundingClientRect().top / innerHeight };
+  };
+  let rt; document.addEventListener('scroll', () => { clearTimeout(rt); rt = setTimeout(remember, 120); }, { passive: true, capture: true });
+  addEventListener('resize', () => {
+    drop();
+    if (innerWidth > innerHeight) P.classList.remove('rot');
+    if (innerWidth === wide) return;
+    wide = innerWidth; clearTimeout(busy);
+    const s = seen; if (s?.box.isConnected) requestAnimationFrame(() => { if (s.top) s.box.scrollTop = 0; else if (s.el.isConnected) s.box.scrollTop += s.el.getBoundingClientRect().top - s.at * innerHeight; });
+    busy = setTimeout(() => { busy = 0; remember(); }, 500);
+  });
 }
 
 /* ================= layers (work with the back swipe) ================= */
@@ -344,16 +366,17 @@ function openTitle(id) {
     const seen = new Set();
     el.innerHTML = `<div class="wash"><img src="${pic(t.poster)}" alt=""></div>
       <div class="tools"><div><button class="glass round" data-back aria-label="Back">${ico('left')}</button><button class="glass round" data-more aria-label="More">${ico('dots')}</button></div></div>
-      <section class="hero"><div class="art"><img src="${pic(t.bg)}" alt=""></div>${logo(t)}
+      <div class="lead"><section class="hero"><div class="art"><img src="${pic(t.bg)}" alt=""></div>${logo(t)}
       ${facts(t.year || '', show ? `${ss.length} season${ss.length > 1 ? 's' : ''}` : t.run, t.rate && `IMDb ${t.rate}`, left)}
       <div class="acts"><button class="solid" data-play="${esc(n.f.id)}">${ico('play')}${playLabel(t, n)}</button>${n.on && p && !p[3] ? `<button class="cap glass" data-play="${esc(n.f.id)}" data-zero>Start over</button>` : ''}</div></section>
-      <div class="blurb ${full ? '' : 'cut'}" data-full><p>${esc(t.text)}</p>${t.genres.length || t.cast.length ? `<small>${esc(t.genres.join(', '))}</small>${t.cast.length ? `<small>With ${esc(t.cast.slice(0, 4).join(', '))}</small>` : ''}` : ''}</div>
-      ${show ? `<section class="row">${ss.length > 1 ? `<div class="chips">${ss.map(s => `<button data-season="${s}" class="${s === season ? 'on' : ''}">${s ? 'Season ' + s : 'Specials'}</button>`).join('')}</div>` : `<header><h3>Episodes</h3></header>`}<div class="eps">${t.files.filter(f => f.s === season && !seen.has(f.e) && seen.add(f.e)).map(f => {
+      <div class="blurb ${full ? '' : 'cut'}" data-full><p>${esc(t.text)}</p>${t.genres.length || t.cast.length ? `<small>${esc(t.genres.join(', '))}</small>${t.cast.length ? `<small>With ${esc(t.cast.slice(0, 4).join(', '))}</small>` : ''}` : ''}</div></div>
+      <div class="side">${show ? `<section class="row">${ss.length > 1 ? `<div class="chips">${ss.map(s => `<button data-season="${s}" class="${s === season ? 'on' : ''}">${s ? 'Season ' + s : 'Specials'}</button>`).join('')}</div>` : `<header><h3>Episodes</h3></header>`}<div class="eps">${t.files.filter(f => f.s === season && !seen.has(f.e) && seen.add(f.e)).map(f => {
         const x = t.eps?.[`${f.s}.${f.e}`] || [], q = S.p[f.id], z = frac(f);
         return `<button class="ep" data-play="${esc(f.id)}"><span class="thumb"><img loading="lazy" src="${pic(x[1] || t.bg)}" alt="">${z > 0 && z < 1 ? `<span class="bar"><i style="width:${z * 100}%"></i></span>` : ''}</span><span><b>${f.e}. ${esc(epName(t, f))}</b><small>${z > 0 && z < 1 ? mins(q[1] - q[0]) + ' left' : q?.[1] || f.dur ? mins(q?.[1] || f.dur) : gb(f.size)}</small></span>${z === 1 ? ico('check') : ''}</button>`;
-      }).join('')}</div></section>` : t.files.length > 1 ? `<section class="files"><h3>Versions</h3>${t.files.map(f => `<button class="line" data-play="${esc(f.id)}"><span>${esc(f.name)}<small>${gb(f.size)}${f.h ? ` · ${f.h}p` : ''}</small></span>${ico('play')}</button>`).join('')}</section>` : ''}`;
+      }).join('')}</div></section>` : t.files.length > 1 ? `<section class="files"><h3>Versions</h3>${t.files.map(f => `<button class="line" data-play="${esc(f.id)}"><span>${esc(f.name)}<small>${gb(f.size)}${f.h ? ` · ${f.h}p` : ''}</small></span>${ico('play')}</button>`).join('')}</section>` : ''}</div>`;
+    el.classList.toggle('split', show || t.files.length > 1);
   };
-  stack[stack.length - 1].draw = draw; draw();
+  Object.assign(stack[stack.length - 1], { draw, id }); draw();
   const t = titleOf(id); meta(t.type, id).then(() => { if (el.isConnected) draw(); });
   el.addEventListener('click', async e => {
     const s = e.target.closest('[data-season]'); if (s) { season = +s.dataset.season; const y = el.scrollTop; draw(); el.scrollTop = y; return; }
@@ -566,7 +589,7 @@ let lastCue = ''; const cueLoop = () => { if (E?.sub || lastCue) { const h = E?.
 const acts = {
   close: () => back(), back: () => hop(-10), fwd: () => hop(10), next: () => now?.next && play(now.next),
   play() { if (now?.lost) { now.lost = false; note(''); P.classList.add('busy'); if (E.sb) E.retry(); else { play(now.f); return; } } V.paused ? V.play().catch(() => {}) : V.pause(); },
-  rotate() { const cs = getComputedStyle(document.documentElement); P.style.setProperty('--rt', cs.getPropertyValue('--st')); P.style.setProperty('--rb', cs.getPropertyValue('--sb')); P.classList.toggle('rot'); touchHud(); },
+  rotate() { const cs = getComputedStyle(document.documentElement); for (const [k, v] of [['--rt', '--st'], ['--rb', '--sb'], ['--rr', '--sr'], ['--rl', '--sl']]) P.style.setProperty(k, cs.getPropertyValue(v)); P.classList.toggle('rot'); touchHud(); },
   async pip() { try { if (V.webkitSetPresentationMode) V.webkitSetPresentationMode(V.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture'); else if (document.pictureInPictureElement) await document.exitPictureInPicture(); else await V.requestPictureInPicture(); } catch { note('Picture in picture isn’t available here', 2500); } },
   options() {
     if (!E) return;
@@ -629,12 +652,40 @@ document.addEventListener('click', e => {
 });
 document.addEventListener('input', e => { if (e.target.id !== 'q') return; query = e.target.value; $('[data-clear]').hidden = !query; $('#hits').innerHTML = hits(); });
 document.addEventListener('keydown', e => { if (e.target.id === 'q' && e.key === 'Enter') e.target.blur(); });
-document.addEventListener('visibilitychange', () => { if (document.hidden) { savePos(); push(true); } else if (S.link && !E && Date.now() - S.synced > 10 * 6e4) sync(); });
+const fresh = () => { checkUpdate(); if (S.link && !E && Date.now() - S.synced > 10 * 6e4) sync(); };
+document.addEventListener('visibilitychange', () => { if (document.hidden) { savePos(); push(true); } else fresh(); });
+addEventListener('online', fresh);
+setInterval(() => { if (!document.hidden) fresh(); }, 10 * 6e4);
 addEventListener('pagehide', () => { savePos(); push(true); });
 
+/* ================= updates =================
+   A new version loads itself. Covers, spots and settings live in the phone's
+   database, which updates never touch, and it waits until nothing is playing. */
+let newer = false, touched = 0, applyT;
+for (const n of ['pointerdown', 'keydown', 'scroll']) addEventListener(n, () => { touched = Date.now(); }, { passive: true, capture: true });
+async function checkUpdate() {
+  if (newer) return applyUpdate();
+  const w = (await navigator.serviceWorker?.getRegistration().catch(() => null))?.active; if (!w) return;
+  const c = new MessageChannel(); c.port1.onmessage = e => { if (e.data === 'new') { newer = true; applyUpdate(); } };
+  w.postMessage('check', [c.port2]);
+}
+async function applyUpdate() {
+  clearTimeout(applyT);
+  const quiet = P.hidden && !syncing && !$('.scrim') && !$('#link') && document.activeElement?.tagName !== 'INPUT' && Date.now() - touched > 4000;
+  if (!quiet) { applyT = setTimeout(applyUpdate, 2500); return; }
+  const top = stack[stack.length - 1];
+  try { sessionStorage.setItem('ui', JSON.stringify({ tab, genre, query, y: scrollY, title: top?.id || '', ty: top?.el.scrollTop || 0 })); } catch {}
+  for (const k of KEYS) { clearTimeout(later[k]); await put(k, S[k]); }
+  await Promise.race([push(true), wait(3000)]);
+  location.reload();
+}
+
 /* ================= start ================= */
-history.replaceState({ n: 0 }, '');
-for (const k of KEYS) { const v = await get(k); if (v !== undefined) S[k] = v; }
+history.replaceState({ n: 0 }, ''); history.scrollRestoration = 'manual';
+for (const k of KEYS) { const v = await get(k); if (v !== undefined && v !== null && typeof v === typeof S[k]) S[k] = v; }
+let was = null; try { was = JSON.parse(sessionStorage.getItem('ui')); sessionStorage.removeItem('ui'); } catch {}
+if (was && screens[was.tab]) ({ tab, genre, query } = was);
 render(true); drop(); requestAnimationFrame(() => drop());
+if (was) { scrollTo(0, was.y); if (was.title) { openTitle(was.title); if (stack.length) stack[stack.length - 1].el.scrollTop = was.ty; } toast('Matinee was updated'); }
 sync();
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
+if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(() => navigator.serviceWorker.ready).then(() => setTimeout(checkUpdate, 1500)).catch(() => {});
