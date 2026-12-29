@@ -14,6 +14,9 @@ A liquid glass movie player for the videos in your Google Drive, made for the iP
 
 The app walks you through connecting Google Drive. Your Drive link is stored only on your phone, never in this repo.
 
+## Finding titles
+`match.js` reads the file name (title, year, season, episode, absolute numbers like `- 087`) and ignores tags like `[1080p]`. Exact names are added straight away. Close ones, including misspellings and fan edits, are shown once per movie or show to confirm. Episode numbers that run on across seasons are placed using the show's real season lengths. Misspelled titles are also looked up on TVmaze and Wikipedia; only the title is sent.
+
 ## iPhone Duo
 The layout follows the screen as you fold and unfold, and playback carries on. Open sideways, a show has its story on the left page and episodes on the right. Upright, the picture takes the top half and the controls the bottom half.
 

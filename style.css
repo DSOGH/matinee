@@ -176,6 +176,16 @@ background:linear-gradient(170deg,rgba(70,66,80,.74),rgba(30,28,36,.86));-webkit
 [aria-checked=true] .toggle{background:#56b86a}[aria-checked=true] .toggle::after{transform:translateX(21px)}
 .danger{color:#ff9b91}
 
+.guess{display:flex;align-items:center;gap:12px;border-top:.5px solid rgba(255,255,255,.14);padding:12px 0}.guess:first-child{border:0}
+.guess .who{flex:1;display:flex;gap:14px;align-items:center;text-align:left}.guess .poster{width:58px;border-radius:11px;flex:none;box-shadow:none}.guess .poster .alt{font-size:9px;padding:6px}
+.guess b{display:block;font-size:17px;font-weight:650;line-height:1.22}.guess small{display:block;color:rgba(255,255,255,.76);font-size:14px;line-height:1.35}
+.guess .file{color:var(--faint);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.guess .who>span:last-child{flex:1}
+.guess.no .who{opacity:.42}
+.tickbox{width:48px;height:48px;display:grid;place-items:center;flex:none;margin-right:-8px}
+.tickbox svg{width:30px;height:30px;padding:5px;border-radius:50%;stroke-width:3;border:1.5px solid rgba(255,255,255,.4);color:transparent;transition:.2s}
+.tickbox[aria-checked=true] svg{background:#fff;border-color:#fff;color:#0d0c10}
+.foot{position:sticky;bottom:-24px;margin:6px -20px -24px;padding:14px 20px 22px;background:linear-gradient(transparent,rgba(30,28,36,.92) 34%)}.foot .solid{width:100%}
+
 /* ---- first run ---- */
 .welcome{min-height:100dvh;display:flex;flex-direction:column;justify-content:flex-end;padding:calc(var(--st) + 30px) 24px calc(var(--sb) + 26px);max-width:520px;margin:auto}
 .beam{position:fixed;inset:0;z-index:-1;overflow:hidden;background:radial-gradient(90% 46% at 50% 78%,#6d2f4e 0,#2a1836 45%,#0b0a0d 100%)}

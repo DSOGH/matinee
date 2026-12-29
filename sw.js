@@ -2,7 +2,7 @@
 // When asked, it compares that copy with the website and swaps in the new one as a set.
 // It only stores the app's own files. Your library and settings are kept elsewhere.
 const LIVE = 'matinee-live';   // kept from the old name so updates carry over
-const CODE = ['./', 'style.css', 'app.js', 'engine.js', 'link.gs', 'manifest.webmanifest'];
+const CODE = ['./', 'style.css', 'app.js', 'engine.js', 'match.js', 'link.gs', 'manifest.webmanifest'];
 const REST = ['vendor/mediabunny.js', 'icons/icon-180.png'];
 const grab = async f => {
   const r = await fetch(f + '?u=' + Date.now(), { cache: 'no-store' });
@@ -37,7 +37,9 @@ self.addEventListener('install', e => {
   self.skipWaiting();
   e.waitUntil((async () => {
     const c = await caches.open(LIVE);
-    for (const f of [...CODE, ...REST]) if (!(await c.match(f))) return store(await download());
+    if (!(await c.match('./'))) return store(await download());
+    // A newer version added files: fetch just those. check() swaps the rest and tells the page.
+    await Promise.all([...CODE, ...REST].map(async f => { if (!(await c.match(f))) await c.put(f, await grab(f)); }));
   })());
 });
 self.addEventListener('activate', e => e.waitUntil((async () => {

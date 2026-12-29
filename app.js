@@ -1,10 +1,10 @@
 import { Engine, ByteStore, blobStore, parseSubs, PlayError } from './engine.js';
+import { norm, parse as readName, prefixes, alike, place, HOME, ARCS } from './match.js';
 
 /* ================= helpers ================= */
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const ico = n => `<svg aria-hidden="true"><use href="#i-${n}"/></svg>`;
-const norm = s => String(s || '').normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/&/g, 'and').replace(/['’]/g, '').replace(/[^a-z0-9\u0080-\uffff]+/g, ' ').trim();
 const hue = s => { let h = 7; for (const c of String(s)) h = (h * 31 + c.charCodeAt(0)) % 360; return h; };
 const clock = s => { s = Math.max(0, Math.floor(s || 0)); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s % 60).padStart(2, '0'); };
 const mins = s => { const m = Math.max(1, Math.round(s / 60)); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} hr${m % 60 ? ` ${m % 60} min` : ''}`; };
@@ -22,7 +22,7 @@ const put = async (k, v) => { const d = await db; return d && new Promise(r => {
 
 // m: file -> [type, titleId, season, episode, changed, name, year]   type: m movie, s show, x hidden, o other
 // p: file -> [position, length, changed, watched]
-const S = { link: '', files: {}, subs: [], m: {}, p: {}, meta: {}, tried: {}, prefs: {}, synced: 0 };
+const S = { link: '', files: {}, subs: [], m: {}, p: {}, meta: {}, tried: {}, guess: {}, prefs: {}, synced: 0 };
 const KEYS = Object.keys(S);
 const later = {}; const save = k => { clearTimeout(later[k]); later[k] = setTimeout(() => put(k, S[k]), 250); };
 
@@ -94,7 +94,7 @@ async function sync(loud) {
     if (cloud) for (const [k, t] of [['m', 4], ['p', 2]]) for (const id in cloud[k] || {}) if (!S[k][id] || cloud[k][id][t] > S[k][id][t]) S[k][id] = cloud[k][id];
     takePrefs();
     ['files', 'subs', 'm', 'p', 'synced'].forEach(save);
-    render(); await autoMatch(); await fillMeta();
+    render(); await autoMatch(); askGuesses(); await fillMeta();
     if (loud) toast('Your library is up to date');
   } catch (e) { if (loud || !Object.keys(S.files).length) toast(e.message, 5000); }
   finally { syncing = false; render(); }
@@ -113,29 +113,16 @@ async function push(now) {
 }
 
 /* ================= names -> titles ================= */
-const JUNK = /\b(2160p|1080[pi]|720p|480p|576p|4k|uhd|hdr\d*|dv|dovi|blu ?ray|b[dr]rip|web ?dl|web ?rip|web|hdtv|dvd ?rip|dvd|remux|x26[45]|h ?26[45]|hevc|avc|av1|10 ?bit|aac\d*|ac3|e?ac3|ddp?\d*|dts|truehd|atmos|proper|repack|extended|unrated|remastered|imax|multi|dual ?audio|complete|criterion|theatrical|directors cut|nf|amzn|dsnp|hmax|atvp)\b/i;
-const HOME = /^(img|vid|mvi|dsc|pxl|gx|gh|gopr|dji|mov|screen ?rec|rpreplay|whatsapp|trim|snapchat|video|fullsizerender|copy of img)[\s_.-]?[\d_]|^\d{8}[_ ]|^(rpreplay|screen ?recording|trim\.)/i;
+// Reading a name can depend on its neighbours, so results are kept until the file list changes.
+let readFor = null, readAs = null, near = null;
 function parse(f) {
-  const clean = s => s.replace(/\.[a-z0-9]{2,4}$/i, '').replace(/^\[[^\]]*\]\s*/, '').replace(/[._]+/g, ' ').replace(/\s+/g, ' ').trim();
-  const cut = s => {
-    let y = 0; s = s.replace(/^(www \S+ \S+)\s*-\s*/i, '');
-    const ys = [...s.matchAll(/[([ ]((?:19|20)\d\d)(?=[)\] ]|$)/g)].filter(m => m.index > 0);
-    if (ys.length) { const m = ys[ys.length - 1]; y = +m[1]; s = s.slice(0, m.index); }
-    const j = s.search(JUNK); if (j > 0) s = s.slice(0, j);
-    return { title: s.replace(/[[({][^\])}]*$/, '').replace(/[[(]\s*[\])]/g, '').replace(/[\s\-–:,]+$/, '').trim(), year: y };
-  };
-  const n = clean(f.name), [d1, d2] = (f.up || ['', '']).map(x => x.replace(/[._]+/g, ' ').trim());
-  const seasonDir = /^(?:season|series|s)\s*0?(\d{1,2})\b/i.exec(d1) || /\b(?:season|s)\s*0?(\d{1,2})\b/i.exec(d1);
-  let m = /(.*?)\s*[-([ ]*\bS(\d{1,2}) ?[-x]? ?E(\d{1,3})/i.exec(n) || /(.*?)\s*[-([ ]*\b(\d{1,2})x(\d{2,3})\b/.exec(n) || /(.*?)\s*-?\s*season (\d{1,2}).*?ep(?:isode)? ?(\d{1,3})/i.exec(n);
-  if (!m && seasonDir) { const e = /(?:^|\b(?:e|ep|episode)\s*|\s-\s)0?(\d{1,3})\b/i.exec(n); if (e) m = [0, '', seasonDir[1], e[1]]; }
-  if (m) {
-    let t = cut(m[1] || '');
-    if (!t.title) t = cut(/^(season|series|s)\s*\d/i.test(d1) ? d2 : d1.replace(/\b(season|s)\s*\d.*$/i, ''));
-    return { type: 's', ...t, s: +m[2], e: +m[3] };
-  }
-  const t = cut(n);
-  return { type: 'm', title: t.title || n, year: t.year };
+  if (readFor !== S.files) { readFor = S.files; readAs = new Map(); near = {}; for (const x of Object.values(S.files)) for (const p of prefixes(x)) near[p] = (near[p] || 0) + 1; }
+  let g = readAs.get(f.id); if (!g) readAs.set(f.id, g = readName(f, k => near[k] || 0));
+  return g;
 }
+const base = id => id.split('~')[0];                       // a fan edit is "tt123~recut"
+const variant = (hit, fan) => fan ? { ...hit, id: `${base(hit.id)}~${norm(fan).replace(/ /g, '')}`, name: `${hit.name} ${fan}` } : hit;
+const seasonName = (t, s) => (t.id.includes('~') && s && ARCS[norm(t.name)]?.[s - 1]?.[2]) || (s ? 'Season ' + s : 'Specials');
 const CINE = 'https://v3-cinemeta.strem.io/';
 async function lookup(type, q) {
   q = q.trim(); if (!q) return [];
@@ -145,6 +132,7 @@ async function lookup(type, q) {
 }
 const metaBusy = {};
 async function meta(type, id) {
+  id = base(id);
   const have = S.meta[id];
   if (!/^tt\d+$/.test(id) || (have && Date.now() - have.at < (type === 's' ? 7 : 60) * 864e5)) return have;
   return metaBusy[id] ||= (async () => {
@@ -159,29 +147,81 @@ async function meta(type, id) {
 }
 async function pool(list, n, fn) { let i = 0; await Promise.all(Array.from({ length: n }, async () => { while (i < list.length) await fn(list[i++]); })); }
 function assign(f, type, hit, s = 0, e = 0) { S.m[f.id] = [type, hit.id, s, e, Date.now(), hit.name, hit.year || 0]; mark('m', f.id); }
+// Finds a title even when it's misspelled: the plain search first, then the start of each word,
+// then TVmaze or Wikipedia, which both correct typos.
+const askJSON = async u => { try { const r = await fetch(u); return r.ok ? await r.json() : null; } catch { return null; } };
+async function find(type, title) {
+  const all = new Map(), add = l => l.forEach(h => all.has(h.id) || all.set(h.id, { ...h, n: all.size }));
+  const best = () => Math.max(0, ...[...all.values()].map(h => alike(title, h.name)));
+  add(await lookup(type, title));
+  if (best() < .9) { const w = norm(title).split(' '), short = w.map(x => x.length > 5 ? x.slice(0, Math.ceil(x.length * .6)) : x).join(' '); if (short !== w.join(' ')) add(await lookup(type, short).catch(() => [])); }
+  if (best() < .9) {
+    const q = encodeURIComponent(title); let names = [];
+    if (type === 's') names = ((await askJSON(`https://api.tvmaze.com/search/shows?q=${q}`)) || []).slice(0, 3).map(x => x.show?.name);
+    if (!names.length) {
+      const wiki = 'https://en.wikipedia.org/w/api.php?format=json&origin=*&', kind = type === 's' ? 'tv series' : 'film';
+      names = ((await askJSON(`${wiki}action=opensearch&profile=fuzzy&limit=5&search=${q}`)) || [])[1] || [];
+      const s = (await askJSON(`${wiki}action=query&list=search&srinfo=suggestion&srprop=&srlimit=3&srsearch=${q}%20${encodeURIComponent(kind)}`))?.query;
+      names = [s?.searchinfo?.suggestion?.replace(new RegExp(` ${kind}$`), ''), ...names, ...(s?.search || []).map(x => x.title)];
+    }
+    names = [...new Set(names.filter(Boolean).map(x => x.replace(/ \([^)]*\)$/, '')))].filter(x => alike(title, x) >= .6).sort((x, y) => alike(title, y) - alike(title, x)).slice(0, 2);
+    for (const x of names) add(await lookup(type, x).catch(() => []));
+  }
+  return [...all.values()];
+}
+function choose(g, hits) {
+  let top = null;
+  for (const h of hits) {
+    const like = alike(g.title, h.name), gap = g.year && h.year ? Math.abs(g.year - h.year) : null;
+    const score = like - Math.min(h.n, 20) * .008 + (gap === null ? 0 : gap === 0 ? .06 : gap === 1 ? .03 : g.type === 's' ? -.06 : -.22);
+    if (!top || score > top.score) top = { h, like, gap, score };
+  }
+  if (!top || top.like < .62 || top.score < .5) return null;
+  const a = norm(g.title), b = norm(top.h.name);
+  const sure = !g.edit && ((top.like >= .99 && (top.gap === null || top.gap <= 1 || g.type === 's')) || (top.gap === 0 && (a.startsWith(b) || b.startsWith(a))));
+  return { hit: top.h, sure };
+}
+const keyOf = g => g.type + '|' + norm(g.title) + (g.type === 'm' ? '|' + g.year : '') + (g.edit ? '~' + g.edit : '');
+// Puts files under a title. Seasons and episodes come from the names; anything unclear stays behind.
+async function settle(files, type, hit, fan) {
+  const h = variant(hit, type === 's' ? fan : '');
+  if (type === 'm') { files.forEach(f => assign(f, 'm', h)); return files.length; }
+  const m = await meta('s', hit.id), out = place(files.map(f => ({ f, g: parse(f) })), m?.eps, !!fan, h.name);
+  let n = 0; for (const x of out) if (x.ok) { assign(x.f, 's', h, x.s, x.e); n++; } else S.tried[x.f.id] = Date.now();
+  save('tried'); return n;
+}
 async function autoMatch() {
-  const groups = {};
+  if (S.tried.v !== 2) S.tried = { v: 2 };                 // the reader got better, so look again
+  for (const k in S.guess) { const g = S.guess[k]; g.ids = g.ids.filter(id => S.files[id] && (!S.m[id] || S.m[id][1] === base(g.hit.id) && g.fan)); if (!g.ids.some(id => !S.m[id])) delete S.guess[k]; }
+  const waiting = new Set(Object.values(S.guess).flatMap(g => g.ids)), groups = {}, known = {};
   for (const f of Object.values(S.files)) {
-    if (S.m[f.id]) continue;
-    const g = parse(f);
+    const m = S.m[f.id], g = parse(f);
+    if (m) { if (m[0] === 's' && g.type === 's' && /^tt/.test(m[1])) (known[keyOf(g)] ||= []).push([f, m]); continue; }
     if (g.type === 'm' && (HOME.test(f.name) || (f.dur && f.dur < 480))) { S.m[f.id] = ['o', '', 0, 0, 1, '', 0]; continue; }
-    if (S.tried[f.id] > Date.now() - 7 * 864e5) continue;
-    (groups[g.type + norm(g.title) + g.year] ||= { ...g, list: [] }).list.push([f, g]);
+    if (waiting.has(f.id) || S.tried[f.id] > Date.now() - 7 * 864e5) continue;
+    (groups[keyOf(g)] ||= { g, list: [] }).list.push(f);
   }
   save('m');
   let n = 0;
-  await pool(Object.values(groups), 4, async g => {
+  await pool(Object.entries(groups), 4, async ([key, { g, list }]) => {
     try {
-      const hits = await lookup(g.type, g.title), t = norm(g.title);
-      const same = hits.filter(h => norm(h.name) === t), near = h => !g.year || !h.year || Math.abs(h.year - g.year) <= 1;
-      const hit = same.find(near) || (g.year ? hits.slice(0, 5).find(h => h.year === g.year && (norm(h.name).startsWith(t) || t.startsWith(norm(h.name)))) : g.type === 's' && !same.length && hits.length && norm(hits[0].name).startsWith(t + ' ') && hits.length === 1 ? hits[0] : null);
-      for (const [f, x] of g.list) hit ? assign(f, g.type, hit, x.s || 0, x.e || 0) : S.tried[f.id] = Date.now();
-      if (++n % 6 === 0) render();
-    } catch {}
+      // You already said what this show is, so new episodes just join it.
+      const mine = known[key]?.find(([, m]) => !!g.edit === m[1].includes('~'))?.[1];
+      if (mine) { await settle(list, 's', { id: base(mine[1]), name: g.edit ? mine[5].replace(new RegExp(` ${g.edit}$`), '') : mine[5], year: mine[6] }, g.edit); return; }
+      const got = choose(g, await find(g.type, g.title));
+      if (!got) list.forEach(f => { S.tried[f.id] = Date.now(); });
+      else if (got.sure) await settle(list, g.type, got.hit, '');
+      else {
+        const id = g.type + '|' + variant(got.hit, g.edit).id, was = S.guess[id];
+        const moved = g.edit ? (known[key] || []).filter(([, m]) => m[1] === got.hit.id).map(([f]) => f.id) : [];
+        await meta(g.type, got.hit.id);
+        S.guess[id] = { type: g.type, hit: { id: got.hit.id, name: got.hit.name, year: got.hit.year, poster: got.hit.poster }, fan: g.edit, ids: [...new Set([...(was?.ids || []), ...list.map(f => f.id), ...moved])], seen: false };
+      }
+    } catch {} finally { if (++n % 6 === 0) render(); }
   });
-  save('tried');
+  save('tried'); save('guess');
 }
-async function fillMeta() { let n = 0; await pool(titles().filter(t => !S.meta[t.id]), 4, async t => { await meta(t.type, t.id); if (++n % 6 === 0) render(); }); }
+async function fillMeta() { let n = 0; await pool(titles().filter(t => !S.meta[base(t.id)]), 4, async t => { await meta(t.type, t.id); if (++n % 6 === 0) render(); }); }
 
 /* ================= library ================= */
 function titles() {
@@ -192,15 +232,16 @@ function titles() {
     t.files.push({ ...f, s: m[2], e: m[3] }); t.at = Math.max(t.at, f.at);
   }
   return Object.values(by).map(t => {
-    const x = S.meta[t.id] || {};
+    let x = S.meta[base(t.id)] || {}; const tt = base(t.id);
+    if (tt !== t.id) x = { ...x, name: t.name, logo: '', eps: {} };
     t.files.sort((a, b) => a.s - b.s || a.e - b.e || b.size - a.size);
-    return { genres: [], cast: [], eps: {}, text: '', ...x, ...t, name: x.name || t.name, year: x.year || t.year, poster: x.poster || (/^tt/.test(t.id) ? `https://images.metahub.space/poster/small/${t.id}/img` : ''), bg: x.bg || (/^tt/.test(t.id) ? `https://images.metahub.space/background/medium/${t.id}/img` : '') };
+    return { genres: [], cast: [], eps: {}, text: '', ...x, ...t, name: x.name || t.name, year: x.year || t.year, poster: x.poster || (/^tt/.test(tt) ? `https://images.metahub.space/poster/small/${tt}/img` : ''), bg: x.bg || (/^tt/.test(tt) ? `https://images.metahub.space/background/medium/${tt}/img` : '') };
   });
 }
 const titleOf = id => titles().find(t => t.id === id);
 const unmatched = () => Object.values(S.files).filter(f => !S.m[f.id]).sort((a, b) => b.at - a.at);
 const frac = f => { const p = S.p[f.id]; return !p ? 0 : p[3] ? 1 : p[1] ? p[0] / p[1] : 0; };
-const epName = (t, f) => t.eps?.[`${f.s}.${f.e}`]?.[0] || `Episode ${f.e}`;
+const epName = (t, f) => t.eps?.[`${f.s}.${f.e}`]?.[0] || (parse(f).rest || `Episode ${f.e}`);
 // What the Play button should start.
 function upNext(t) {
   if (t.type === 'm') { const f = t.files.slice().sort((a, b) => (S.p[b.id]?.[2] || 0) - (S.p[a.id]?.[2] || 0))[0]; return { f, on: frac(f) > 0 && frac(f) < 1, at: S.p[f.id]?.[2] || 0 }; }
@@ -227,7 +268,12 @@ let amb = ''; const ambient = u => { u = pic(u); if (u === amb) return; amb = u;
 /* ================= screens ================= */
 let tab = 'home', genre = '', query = '', pages = {};
 const gear = `<button class="glass round" data-go="settings" aria-label="Settings">${ico('gear')}</button>`;
-function nudge() { const n = unmatched().length; return n ? `<button class="nudge glass" data-go="sort"><em>${n}</em><div><b>${n === 1 ? 'Video needs' : 'Videos need'} a cover</b><small>Tap to choose the movie or show</small></div>${ico('chev')}</button>` : ''; }
+const guesses = () => Object.entries(S.guess).filter(([, g]) => g.ids.some(id => S.files[id]));
+function nudge() {
+  const g = guesses(), held = new Set(g.flatMap(([, x]) => x.ids)), n = unmatched().filter(f => !held.has(f.id)).length;
+  const card = (go, k, b, s) => `<button class="nudge glass" data-go="${go}"><em>${k}</em><div><b>${b}</b><small>${s}</small></div>${ico('chev')}</button>`;
+  return (g.length ? card('review', g.length, g.length === 1 ? 'Is this right?' : 'Are these right?', `Best guess for ${held.size} video${held.size === 1 ? '' : 's'}`) : '') + (n ? card('sort', n, n === 1 ? 'Video needs a cover' : 'Videos need a cover', 'Tap to choose the movie or show') : '');
+}
 const screens = {
   home() {
     const ts = titles(), on = watching(ts), fresh = ts.slice().sort((a, b) => b.at - a.at);
@@ -375,7 +421,7 @@ function openTitle(id) {
       ${facts(t.year || '', show ? `${ss.length} season${ss.length > 1 ? 's' : ''}` : t.run, t.rate && `IMDb ${t.rate}`, left)}
       <div class="acts"><button class="solid" data-play="${esc(n.f.id)}">${ico('play')}${playLabel(t, n)}</button>${n.on && p && !p[3] ? `<button class="cap glass" data-play="${esc(n.f.id)}" data-zero>Start over</button>` : ''}</div></section>
       <div class="blurb ${full ? '' : 'cut'}" data-full><p>${esc(t.text)}</p>${t.genres.length || t.cast.length ? `<small>${esc(t.genres.join(', '))}</small>${t.cast.length ? `<small>With ${esc(t.cast.slice(0, 4).join(', '))}</small>` : ''}` : ''}</div></div>
-      <div class="side">${show ? `<section class="row">${ss.length > 1 ? `<div class="chips">${ss.map(s => `<button data-season="${s}" class="${s === season ? 'on' : ''}">${s ? 'Season ' + s : 'Specials'}</button>`).join('')}</div>` : `<header><h3>Episodes</h3></header>`}<div class="eps">${t.files.filter(f => f.s === season && !seen.has(f.e) && seen.add(f.e)).map(f => {
+      <div class="side">${show ? `<section class="row">${ss.length > 1 ? `<div class="chips">${ss.map(s => `<button data-season="${s}" class="${s === season ? 'on' : ''}">${esc(seasonName(t, s))}</button>`).join('')}</div>` : `<header><h3>Episodes</h3></header>`}<div class="eps">${t.files.filter(f => f.s === season && !seen.has(f.e) && seen.add(f.e)).map(f => {
         const x = t.eps?.[`${f.s}.${f.e}`] || [], q = S.p[f.id], z = frac(f);
         return `<button class="ep" data-play="${esc(f.id)}"><span class="thumb"><img loading="lazy" src="${pic(x[1] || t.bg)}" alt="">${z > 0 && z < 1 ? `<span class="bar"><i style="width:${z * 100}%"></i></span>` : ''}</span><span><b>${f.e}. ${esc(epName(t, f))}</b><small>${z > 0 && z < 1 ? mins(q[1] - q[0]) + ' left' : q?.[1] || f.dur ? mins(q?.[1] || f.dur) : gb(f.size)}</small></span>${z === 1 ? ico('check') : ''}</button>`;
       }).join('')}</div></section>` : t.files.length > 1 ? `<section class="files"><h3>Versions</h3>${t.files.map(f => `<button class="line" data-play="${esc(f.id)}"><span>${esc(f.name)}<small>${gb(f.size)}${f.h ? ` · ${f.h}p` : ''}</small></span>${ico('play')}</button>`).join('')}</section>` : ''}</div>`;
@@ -415,49 +461,102 @@ function sortPage() {
   };
   stack[stack.length - 1].draw = draw; draw();
 }
-function matchSheet(fid, from) {
+// "Are these right?" One tick per movie or show, never one per file.
+function askGuesses() {
+  if (!guesses().some(([, g]) => !g.seen) || stack.length || !P.hidden || document.activeElement?.tagName === 'INPUT') return;
+  review();
+}
+function review() {
+  let list = guesses(); if (!list.length) return;
+  const off = new Set(), files = g => g.ids.map(id => S.files[id]).filter(Boolean);
+  const about = g => {
+    const fs = files(g); if (g.type === 'm') return fs.length > 1 ? `Movie · ${fs.length} files` : 'Movie';
+    const h = variant(g.hit, g.fan), at = place(fs.map(f => ({ f, g: parse(f) })), S.meta[base(h.id)]?.eps, !!g.fan, h.name).filter(x => x.ok), ss = [...new Set(at.map(x => x.s))].sort((a, b) => a - b);
+    const where = ss.length === 1 ? seasonName(h, ss[0]) : ss.length ? (h.id.includes('~') && ARCS[norm(h.name)] ? ss.map(s => seasonName(h, s)).join(', ') : `${ss.length} seasons`) : '';
+    return [`${fs.length} episode${fs.length > 1 ? 's' : ''}`, where].filter(Boolean).join(' · ');
+  };
+  const el = sheet('Are these right?', 'The file names weren’t exact, so these are best guesses. Untick any that are wrong, or tap one to change it.', '<div class="opts"></div>');
+  const draw = () => {
+    list = guesses(); if (!list.length) { if (stack[stack.length - 1]?.el === el) back(); return; }
+    list.forEach(([, g]) => { g.seen = true; }); save('guess');
+    const n = list.filter(([k]) => !off.has(k)).length;
+    $('.opts', el).innerHTML = list.map(([k, g]) => { const h = variant(g.hit, g.fan); return `<div class="guess ${off.has(k) ? 'no' : ''}"><button class="who" data-fix="${esc(k)}"><span class="poster" style="--h:${hue(h.name)}"><span class="alt">${esc(h.name)}</span>${pic(g.hit.poster) ? `<img src="${pic(g.hit.poster)}" alt="">` : ''}</span><span><b>${esc(h.name)}</b><small>${esc([g.hit.year || '', about(g)].filter(Boolean).join(' · '))}</small><small class="file">${esc(files(g)[0]?.name)}</small></span></button><button class="tickbox" role="checkbox" aria-checked="${!off.has(k)}" data-tick="${esc(k)}" aria-label="${esc(h.name)} is right">${ico('check')}</button></div>`; }).join('')
+      + `<div class="foot"><button class="solid" data-yes>${n === list.length ? (n === 1 ? 'Yes, add it' : `Yes, add all ${n}`) : n ? `Add ${n}, skip ${list.length - n}` : 'None of these'}</button></div>`;
+  };
+  stack[stack.length - 1].draw = draw; draw();
+  el.addEventListener('click', async e => {
+    const q = a => e.target.closest(`[data-${a}]`); let b;
+    if (b = q('tick')) { const k = b.dataset.tick; off.has(k) ? off.delete(k) : off.add(k); const y = el.firstElementChild.scrollTop; draw(); el.firstElementChild.scrollTop = y; }
+    else if (b = q('fix')) { const g = S.guess[b.dataset.fix]; if (g) matchSheet(g.ids[0], null, g.ids); }
+    else if (b = q('yes')) {
+      b.disabled = true; b.textContent = 'Adding…'; let n = 0, skip = 0;
+      for (const [k, g] of list) {
+        if (off.has(k)) { files(g).forEach(f => { if (!S.m[f.id]) S.tried[f.id] = 1e15; }); skip++; } else n += await settle(files(g), g.type, g.hit, g.fan);
+        delete S.guess[k];
+      }
+      save('guess'); save('tried'); await back(); render(); fillMeta().then(() => render());
+      toast(n ? `Added ${n} video${n > 1 ? 's' : ''}` : 'Skipped. Find them under Choose covers.'); if (n && skip) toast(`Added ${n} videos. Skipped ones are under Choose covers.`, 4000);
+    }
+  });
+}
+function matchSheet(fid, from, group) {
   const f = S.files[fid]; if (!f) return;
   const g = parse(f), cur = S.m[fid]; let type = from?.type || g.type, s = cur?.[2] || g.s || 1, e = cur?.[3] || g.e || 1, seq = 0, res = [];
-  // Other episodes that clearly belong with this one move together.
-  const mates = Object.values(S.files).filter(x => { if (x.id === fid) return false; if (from) return from.files.some(y => y.id === x.id); const m = S.m[x.id]; if (m && m[0] !== 'o') return false; const h = parse(x); return h.type === 's' && g.type === 's' && norm(h.title) === norm(g.title); });
-  let all = mates.length > 0;
-  sheet('What is this?', esc(f.name), `<div class="seg"><button data-type="m">Movie</button><button data-type="s">Show</button></div>
+  // Files that clearly belong with this one move together.
+  const mates = Object.values(S.files).filter(x => { if (x.id === fid) return false; if (group) return group.includes(x.id); if (from) return from.files.some(y => y.id === x.id); const m = S.m[x.id]; if (m && m[0] !== 'o') return false; const h = parse(x); return h.type === 's' && keyOf(h) === keyOf(g); });
+  let all = mates.length > 0, auto = g.e !== null || !!g.rest, fan = !!g.edit;
+  const sw = (k, on, t, sub) => `<button class="line" role="switch" aria-checked="${on}" data-sw="${k}"><span>${t}${sub ? `<small>${sub}</small>` : ''}</span><i class="toggle"></i></button>`;
+  sheet('What is this?', esc(f.name) + (mates.length && group ? ` and ${mates.length} more` : ''), `<div class="seg"><button data-type="m">Movie</button><button data-type="s">Show</button></div>
     <label class="field">${ico('search')}<input id="mq" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" value="${esc(g.title)}" aria-label="Title"></label>
     <div id="mshow"></div><div id="mres"></div>
-    <h3>Not listed?</h3><button class="line" data-own><span>Use this name without a cover</span></button><button class="line" data-hide><span>Hide this video</span></button>`, el => {
+    <h3>Not listed?</h3><button class="line" data-own><span>Use this name without a cover</span></button><button class="line" data-hide><span>Hide ${mates.length && group ? 'these videos' : 'this video'}</span></button>`, el => {
     const box = $('#mres', el), inp = $('#mq', el);
     const head = () => {
       $$('[data-type]', el).forEach(b => b.classList.toggle('on', b.dataset.type === type));
-      $('#mshow', el).innerHTML = type === 's' ? `<div style="height:8px"></div>${[['Season', s, 's'], ['Episode', e, 'e']].map(([n, v, k]) => `<div class="step"><span>${n}</span><button data-n="${k}-" aria-label="${n} down">−</button><output>${v}</output><button data-n="${k}+" aria-label="${n} up">+</button></div>`).join('')}
-        ${mates.length ? `<button class="line" role="switch" aria-checked="${all}" data-all><span>Include ${mates.length} other episode${mates.length > 1 ? 's' : ''}</span><i class="toggle"></i></button>` : ''}` : '';
+      $('#mshow', el).innerHTML = type !== 's' ? '' : `<div style="height:8px"></div>${mates.length ? sw('all', all, `Include ${mates.length} other episode${mates.length > 1 ? 's' : ''}`) : ''}
+        ${g.edit ? sw('fan', fan, 'Fan edit with its own numbering', 'Keeps it apart from the original show') : ''}
+        ${sw('auto', auto, 'Set season and episode from the name', g.e !== null && !auto ? 'Off: use the numbers below for this file' : '')}
+        ${auto ? '' : [['Season', s, 's'], ['Episode', e, 'e']].map(([n, v, k]) => `<div class="step"><span>${n}</span><button data-n="${k}-" aria-label="${n} down">−</button><output>${v}</output><button data-n="${k}+" aria-label="${n} up">+</button></div>`).join('')}`;
     };
-    const find = async () => {
+    const look = async () => {
       const me = ++seq; box.innerHTML = '<div class="spinner"></div>';
       try {
-        let r = await lookup(type, inp.value); if (me !== seq) return;
-        res = r = r.slice(0, 18);
-        box.innerHTML = r.length ? `<div class="grid">${r.map((x, i) => `<button class="pick" data-i="${i}"><span class="poster" style="--h:${hue(x.name)}"><span class="alt">${esc(x.name)}</span><img src="${pic(x.poster)}" alt=""></span>${esc(x.name)}<br><small>${x.year || ''}</small></button>`).join('')}</div>` : '<p class="sub" style="padding:18px 2px">Nothing found. Try a shorter title.</p>';
-      } catch (x) { if (me === seq) box.innerHTML = `<p class="sub" style="padding:18px 2px">${esc(navigator.onLine === false ? 'You’re offline.' : 'Couldn’t reach the movie database. Try again in a moment.')}</p>`; }
+        const r = await find(type, inp.value.trim()); if (me !== seq) return;
+        res = r.map(h => [alike(inp.value, h.name) - h.n * .02, h]).sort((x, y) => y[0] - x[0]).map(x => x[1]).slice(0, 18);
+        box.innerHTML = res.length ? `<div class="grid">${res.map((x, i) => `<button class="pick" data-i="${i}"><span class="poster" style="--h:${hue(x.name)}"><span class="alt">${esc(x.name)}</span><img src="${pic(x.poster)}" alt=""></span>${esc(x.name)}<br><small>${x.year || ''}</small></button>`).join('')}</div>` : '<p class="sub" style="padding:18px 2px">Nothing found. Try a shorter title.</p>';
+      } catch { if (me === seq) box.innerHTML = `<p class="sub" style="padding:18px 2px">${navigator.onLine === false ? 'You’re offline.' : 'Couldn’t reach the movie database. Try again in a moment.'}</p>`; }
     };
     const done = async hit => {
-      assign(f, type, hit, type === 's' ? s : 0, type === 's' ? e : 0);
-      if (type === 's' && all || from && from.type === 'm') for (const x of mates) { const h = parse(x), m = S.m[x.id]; assign(x, type, hit, type === 's' ? h.s ?? m?.[2] ?? s : 0, type === 's' ? h.e ?? m?.[3] ?? 1 : 0); }
-      meta(type, hit.id).then(() => { render(); stack[stack.length - 1]?.draw?.(); });
-      await back(); if (from) { await back(); openTitle(hit.id); }
-      toast(`Saved as ${hit.name}`);
+      seq++; box.innerHTML = '<div class="spinner"></div>';
+      const more = type === 's' ? all : !!(group || from?.type === 'm'), edit = type === 's' && fan && /^tt/.test(hit.id) ? g.edit : '', h = variant(hit, edit);
+      if (type === 'm') [f, ...(more ? mates : [])].forEach(x => assign(x, 'm', h));
+      else {
+        const set = [...(auto ? [f] : []), ...(more ? mates : [])], old = Object.fromEntries(set.map(x => [x.id, S.m[x.id]]));
+        if (!auto) assign(f, 's', h, s, e);
+        const eps = /^tt/.test(hit.id) ? (await meta('s', hit.id))?.eps : null;
+        for (const x of place(set.map(x => ({ f: x, g: parse(x) })), eps, !!edit, h.name)) {
+          if (x.ok) assign(x.f, 's', h, x.s, x.e);
+          else if (old[x.f.id]?.[0] === 's') assign(x.f, 's', h, old[x.f.id][2], old[x.f.id][3]);
+          else if (x.f === f) assign(f, 's', h, s, e);
+        }
+      }
+      for (const k in S.guess) { S.guess[k].ids = S.guess[k].ids.filter(id => !S.m[id] || S.m[id][1] !== h.id && S.guess[k].fan && !group?.includes(id)); if (!S.guess[k].ids.length) delete S.guess[k]; }
+      save('guess'); if (type === 'm') await Promise.race([meta(type, hit.id), wait(1500)]);
+      render(); await back(); if (from) { await back(); openTitle(h.id); }
+      toast(`Saved as ${h.name}`);
     };
-    let t; inp.addEventListener('input', () => { clearTimeout(t); t = setTimeout(find, 350); });
-    inp.addEventListener('keydown', k => { if (k.key === 'Enter') { inp.blur(); clearTimeout(t); find(); } });
+    let t; inp.addEventListener('input', () => { clearTimeout(t); t = setTimeout(look, 450); });
+    inp.addEventListener('keydown', k => { if (k.key === 'Enter') { inp.blur(); clearTimeout(t); look(); } });
     el.addEventListener('click', async c => {
       const q = x => c.target.closest(`[data-${x}]`); let b;
-      if (b = q('type')) { type = b.dataset.type; head(); find(); }
+      if (b = q('type')) { type = b.dataset.type; head(); look(); }
       else if (b = q('n')) { const [k, d] = b.dataset.n; if (k === 's') s = Math.max(0, s + (d === '+' ? 1 : -1)); else e = Math.max(0, e + (d === '+' ? 1 : -1)); head(); }
-      else if (q('all')) { all = !all; head(); }
-      else if (b = q('i')) done(res[b.dataset.i]);
+      else if (b = q('sw')) { const k = b.dataset.sw; if (k === 'all') all = !all; else if (k === 'fan') fan = !fan; else auto = !auto; head(); }
+      else if (b = q('i')) { if (res[b.dataset.i]) done(res[b.dataset.i]); }
       else if (q('own')) { const n = inp.value.trim() || g.title; done({ id: 'own:' + type + norm(n), name: n, year: g.year }); }
-      else if (q('hide')) { S.m[fid] = ['x', '', 0, 0, Date.now(), '', 0]; mark('m', fid); await back(); toast('Hidden. Bring it back in Settings.'); }
+      else if (q('hide')) { [f, ...(group ? mates : [])].forEach(x => { S.m[x.id] = ['x', '', 0, 0, Date.now(), '', 0]; mark('m', x.id); }); for (const k in S.guess) { S.guess[k].ids = S.guess[k].ids.filter(id => !S.m[id]); if (!S.guess[k].ids.length) delete S.guess[k]; } save('guess'); await back(); toast('Hidden. Bring it back in Settings.'); }
     });
-    head(); find();
+    head(); look();
   });
 }
 
@@ -509,7 +608,7 @@ function settings() {
       if (a === 'off' && !sure) { sure = true; $('span', b).innerHTML = 'Tap again to disconnect<small>Your covers and spots stay saved in your link</small>'; return; }
       if (a === 'file') { pickFile(); return; }
       await back();
-      if (a === 'refresh') { S.tried = {}; toast('Checking your Drive'); sync(true); }
+      if (a === 'refresh') { for (const k in S.tried) if (S.tried[k] < 1e14) delete S.tried[k]; toast('Checking your Drive'); sync(true); }
       if (a === 'sort') sortPage(); if (a === 'setup') setup();
       if (a === 'unhide') { hid.forEach(f => { S.m[f.id] = ['o', '', 0, 0, Date.now(), '', 0]; mark('m', f.id); }); sortPage(); }
       if (a === 'off') { await push(); for (const k of KEYS) { S[k] = Array.isArray(S[k]) ? [] : typeof S[k] === 'object' ? {} : typeof S[k] === 'number' ? 0 : ''; await put(k, S[k]); } tok = null; shown = ''; render(true); }
@@ -696,7 +795,7 @@ document.addEventListener('click', e => {
   else if (b = q('genre')) { genre = b.dataset.genre; const x = $('.chips').scrollLeft; render(true); $('#page .view').style.animation = 'none'; $('.chips').scrollLeft = x; }
   else if (b = q('q')) { query = b.dataset.q; render(true); }
   else if (q('clear')) { query = ''; render(true); $('#q').focus(); }
-  else if (b = q('go')) ({ settings, setup, relink: () => { setup(); const i = $('#link'); i.scrollIntoView({ block: 'center' }); i.focus({ preventScroll: true }); }, sort: sortPage, file: pickFile, refresh: () => { sync(true); render(); } })[b.dataset.go]?.();
+  else if (b = q('go')) ({ settings, setup, relink: () => { setup(); const i = $('#link'); i.scrollIntoView({ block: 'center' }); i.focus({ preventScroll: true }); }, sort: sortPage, review, file: pickFile, refresh: () => { sync(true); render(); } })[b.dataset.go]?.();
 });
 document.addEventListener('input', e => { if (e.target.id !== 'q') return; query = e.target.value; $('[data-clear]').hidden = !query; $('#hits').innerHTML = hits(); });
 document.addEventListener('keydown', e => { if (e.target.id === 'q' && e.key === 'Enter') e.target.blur(); });
