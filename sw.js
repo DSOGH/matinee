@@ -33,13 +33,14 @@ async function check() {
   return differs;
 }
 
+let told = true;
 self.addEventListener('install', e => {
   self.skipWaiting();
   e.waitUntil((async () => {
-    const c = await caches.open(LIVE);
-    if (!(await c.match('./'))) return store(await download());
-    // A newer version added files: fetch just those. check() swaps the rest and tells the page.
-    await Promise.all([...CODE, ...REST].map(async f => { if (!(await c.match(f))) await c.put(f, await grab(f)); }));
+    // Always take the newest set, so the next opening is up to date whatever happens to this one.
+    const c = await caches.open(LIVE), old = await c.match('app.js'), was = old && await old.text(), all = await download();
+    told = !was || await all.find(([f]) => f === 'app.js')[1].clone().text() === was;
+    await store(all);
   })());
 });
 self.addEventListener('activate', e => e.waitUntil((async () => {
@@ -47,13 +48,14 @@ self.addEventListener('activate', e => e.waitUntil((async () => {
   await clients.claim();
 })()));
 self.addEventListener('message', e => {
-  if (e.data !== 'check') return;
+  if (e.data !== 'check') return;   // asked by versions from before December 29; newer ones check for themselves
+  if (!told) { told = true; e.ports[0]?.postMessage('new'); return; }
   busy ||= check().catch(() => false).finally(() => { busy = null; });
   e.waitUntil(busy.then(n => e.ports[0]?.postMessage(n ? 'new' : 'same')));
 });
 self.addEventListener('fetch', e => {
   const u = new URL(e.request.url);
-  if (e.request.method !== 'GET' || u.origin !== location.origin) return;
+  if (e.request.method !== 'GET' || u.origin !== location.origin || u.searchParams.has('u')) return;   // ?u= means "really ask the website"
   e.respondWith((async () => {
     const c = await caches.open(LIVE);
     const hit = await c.match(e.request.mode === 'navigate' ? './' : e.request, { ignoreSearch: true });

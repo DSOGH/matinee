@@ -1,6 +1,12 @@
 import { Engine, ByteStore, blobStore, parseSubs, PlayError } from './engine.js';
 import { norm, parse as readName, prefixes, alike, place, HOME, ARCS } from './match.js';
 
+const VERSION = 'December 29, 2026 (b)';   // shown in Settings
+
+/* What this page is running, so it can tell when the website has something newer. */
+const CODE = ['./', 'style.css', 'app.js', 'engine.js', 'match.js', 'link.gs', 'manifest.webmanifest'], EXTRA = ['vendor/mediabunny.js', 'icons/icon-180.png'];
+const running = Promise.all(CODE.map(f => fetch(f).then(r => r.ok ? r.text() : null).catch(() => null)));
+
 /* ================= helpers ================= */
 const $ = (s, r = document) => r.querySelector(s), $$ = (s, r = document) => [...r.querySelectorAll(s)];
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
@@ -32,7 +38,7 @@ class LinkError extends Error {}
 let tok = null, tokP = null;
 async function askLink(a, link = S.link) {
   let r, t;
-  try { r = await fetch(`${link}?a=${a}&n=${Date.now()}`, { credentials: 'omit' }); t = await r.text(); }
+  try { r = await fetch(`${link}?a=${a}&n=${Date.now()}`, { credentials: 'omit', signal: AbortSignal.timeout?.(30000) }); t = await r.text(); }
   catch { throw new LinkError(navigator.onLine === false ? 'You’re offline.' : 'Google didn’t let the app in. In step 3, check that “Who has access” is set to Anyone.'); }
   try { return JSON.parse(t); } catch { throw new LinkError('That link answered, but not the right way. Check that you pasted the whole script and that “Who has access” is Anyone.'); }
 }
@@ -62,7 +68,7 @@ async function listAll(q, fields) {
   do {
     const u = new URLSearchParams({ q, fields: `nextPageToken,files(${fields})`, pageSize: '1000', supportsAllDrives: 'true', includeItemsFromAllDrives: 'true' });
     if (page) u.set('pageToken', page);
-    const d = await (await drive('files?' + u)).json();
+    const d = await (await drive('files?' + u, { signal: AbortSignal.timeout?.(30000) })).json();
     out = out.concat(d.files || []); page = d.nextPageToken || '';
   } while (page && out.length < 20000);
   return out;
@@ -400,7 +406,7 @@ let backP = null;
 const back = () => { if (!stack.length) return Promise.resolve(); const p = new Promise(r => { backP = r; }); history.back(); return p; };
 addEventListener('popstate', e => {
   const n = e.state?.n || 0;
-  while (stack.length > n) { const x = stack.pop(); if (x.close) x.close(); else { x.el.classList.add('out'); setTimeout(() => x.el.remove(), 280); } }
+  while (stack.length > n) { const x = stack.pop(); x.gone?.(); if (x.close) x.close(); else { x.el.classList.add('out'); setTimeout(() => x.el.remove(), 280); } }
   if (!stack.length) { document.body.style.overflow = ''; render(); } else stack[stack.length - 1].draw?.();
   backP?.(); backP = null;
 });
@@ -478,12 +484,11 @@ function review() {
   const el = sheet('Are these right?', 'The file names weren’t exact, so these are best guesses. Untick any that are wrong, or tap one to change it.', '<div class="opts"></div>');
   const draw = () => {
     list = guesses(); if (!list.length) { if (stack[stack.length - 1]?.el === el) back(); return; }
-    list.forEach(([, g]) => { g.seen = true; }); save('guess');
     const n = list.filter(([k]) => !off.has(k)).length;
     $('.opts', el).innerHTML = list.map(([k, g]) => { const h = variant(g.hit, g.fan); return `<div class="guess ${off.has(k) ? 'no' : ''}"><button class="who" data-fix="${esc(k)}"><span class="poster" style="--h:${hue(h.name)}"><span class="alt">${esc(h.name)}</span>${pic(g.hit.poster) ? `<img src="${pic(g.hit.poster)}" alt="">` : ''}</span><span><b>${esc(h.name)}</b><small>${esc([g.hit.year || '', about(g)].filter(Boolean).join(' · '))}</small><small class="file">${esc(files(g)[0]?.name)}</small></span></button><button class="tickbox" role="checkbox" aria-checked="${!off.has(k)}" data-tick="${esc(k)}" aria-label="${esc(h.name)} is right">${ico('check')}</button></div>`; }).join('')
       + `<div class="foot"><button class="solid" data-yes>${n === list.length ? (n === 1 ? 'Yes, add it' : `Yes, add all ${n}`) : n ? `Add ${n}, skip ${list.length - n}` : 'None of these'}</button></div>`;
   };
-  stack[stack.length - 1].draw = draw; draw();
+  Object.assign(stack[stack.length - 1], { draw, gone: () => { guesses().forEach(([, g]) => { g.seen = true; }); save('guess'); } }); draw();
   el.addEventListener('click', async e => {
     const q = a => e.target.closest(`[data-${a}]`); let b;
     if (b = q('tick')) { const k = b.dataset.tick; off.has(k) ? off.delete(k) : off.add(k); const y = el.firstElementChild.scrollTop; draw(); el.firstElementChild.scrollTop = y; }
@@ -596,6 +601,7 @@ function setup() {
 function settings() {
   const hid = Object.values(S.files).filter(f => S.m[f.id]?.[0] === 'x');
   sheet('Settings', S.synced ? `${Object.keys(S.files).length} videos in your Drive` : '', `
+    <button class="line" data-a="update"><span>Check for an app update<small>You have the ${VERSION} version</small></span>${ico('chev')}</button>
     <button class="line" data-a="refresh"><span>Check Drive for new videos</span>${ico('chev')}</button>
     <button class="line" data-a="sort"><span>Choose covers</span>${ico('chev')}</button>
     ${hid.length ? `<button class="line" data-a="unhide"><span>Bring back ${hid.length} hidden video${hid.length > 1 ? 's' : ''}</span>${ico('chev')}</button>` : ''}
@@ -606,6 +612,11 @@ function settings() {
       const b = e.target.closest('[data-a]'), a = b?.dataset.a; if (!a) return;
       if (a === 'copy') { push(); await navigator.clipboard.writeText(S.link).then(() => toast('Link copied'), () => toast('Couldn’t copy')); return; }
       if (a === 'off' && !sure) { sure = true; $('span', b).innerHTML = 'Tap again to disconnect<small>Your covers and spots stay saved in your link</small>'; return; }
+      if (a === 'update') {
+        const t = $('small', b); t.textContent = 'Checking…'; const n = await checkUpdate(true);
+        t.textContent = n === 'new' ? 'Found one. Updating…' : n === 'same' ? `You’re up to date (${VERSION})` : 'Couldn’t check. Try again in a minute.';
+        if (n === 'new') { await wait(500); applyUpdate(true); } return;
+      }
       if (a === 'file') { pickFile(); return; }
       await back();
       if (a === 'refresh') { for (const k in S.tried) if (S.tried[k] < 1e14) delete S.tried[k]; toast('Checking your Drive'); sync(true); }
@@ -808,22 +819,35 @@ addEventListener('pagehide', () => { savePos(); push(true); });
 /* ================= updates =================
    A new version loads itself. Covers, spots and settings live in the phone's
    database, which updates never touch, and it waits until nothing is playing. */
-let newer = false, touched = 0, applyT;
-for (const n of ['pointerdown', 'keydown', 'scroll']) addEventListener(n, () => { touched = Date.now(); }, { passive: true, capture: true });
-async function checkUpdate() {
-  if (newer) return applyUpdate();
-  const w = (await navigator.serviceWorker?.getRegistration().catch(() => null))?.active; if (!w) return;
-  const c = new MessageChannel(); c.port1.onmessage = e => { if (e.data === 'new') { newer = true; applyUpdate(); } };
-  w.postMessage('check', [c.port2]);
+let newer = false, touched = 0, applyT, looking = null;
+for (const n of ['pointerdown', 'keydown']) addEventListener(n, () => { touched = Date.now(); }, { passive: true, capture: true });
+// Compares the website with what's running, saves the new files as one set, then reloads.
+function checkUpdate(ask) {
+  if (newer) { if (!ask) applyUpdate(); return Promise.resolve('new'); }
+  return looking ||= (async () => {
+    try {
+      const mine = await running, live = f => fetch(`${f}?u=${Date.now()}`, { cache: 'no-store', signal: AbortSignal.timeout?.(20000) }).then(async r => { if (!r.ok) throw 0; return new Response(await r.arrayBuffer(), { headers: { 'content-type': r.headers.get('content-type') || '' } }); });
+      const got = await Promise.all(CODE.map(live)), text = await Promise.all(got.map(r => r.clone().text()));
+      if (!text[0].includes('flicks-app')) return 'fail';
+      if (text.every((t, i) => t === mine[i])) return 'same';
+      // If a reload already tried this exact version and it didn't stick, don't go round in circles.
+      const sig = text.map(t => t.length).join(), tries = JSON.parse(sessionStorage.getItem('tried') || '{}');
+      if ((tries[sig] || 0) >= 2 && !ask) return 'fail';
+      tries[sig] = (tries[sig] || 0) + 1; sessionStorage.setItem('tried', JSON.stringify(tries));
+      const extra = await Promise.all(EXTRA.map(live)), c = await caches.open('matinee-live');
+      await Promise.all([...CODE.map((f, i) => c.put(f, got[i])), ...EXTRA.map((f, i) => c.put(f, extra[i]))]);
+      newer = true; if (!ask) applyUpdate(); return 'new';
+    } catch { return 'fail'; } finally { looking = null; }
+  })();
 }
-async function applyUpdate() {
+async function applyUpdate(asked) {
   clearTimeout(applyT);
-  const quiet = P.hidden && !syncing && !$('.scrim') && !$('#link') && document.activeElement?.tagName !== 'INPUT' && Date.now() - touched > 4000;
-  if (!quiet) { applyT = setTimeout(applyUpdate, 2500); return; }
+  const quiet = P.hidden && !$('.scrim') && !$('#link') && document.activeElement?.tagName !== 'INPUT' && Date.now() - touched > 3000;
+  if (!quiet && !(asked && P.hidden)) { applyT = setTimeout(applyUpdate, 2000); return; }
   const top = stack[stack.length - 1];
   try { sessionStorage.setItem('ui', JSON.stringify({ tab, genre, query, y: scrollY, title: top?.id || '', ty: top?.el.scrollTop || 0 })); } catch {}
-  for (const k of KEYS) { clearTimeout(later[k]); await put(k, S[k]); }
-  await Promise.race([push(true), wait(3000)]);
+  for (const k of KEYS) { clearTimeout(later[k]); await Promise.race([put(k, S[k]), wait(1500)]); }
+  await Promise.race([push(true), wait(2500)]);
   location.reload();
 }
 
@@ -834,6 +858,7 @@ let was = null; try { was = JSON.parse(sessionStorage.getItem('ui')); sessionSto
 if (was && screens[was.tab]) ({ tab, genre, query } = was);
 if (S.link && !S.prefs.at && Object.keys(S.prefs).length) savePrefs();
 render(true); drop(); requestAnimationFrame(() => drop());
-if (was) { scrollTo(0, was.y); if (was.title) { openTitle(was.title); if (stack.length) stack[stack.length - 1].el.scrollTop = was.ty; } toast('Flicks was updated'); }
+if (was) { scrollTo(0, was.y); if (was.title) { openTitle(was.title); if (stack.length) stack[stack.length - 1].el.scrollTop = was.ty; } toast('Flicks was updated', 6000); }
 sync();
-if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(() => navigator.serviceWorker.ready).then(() => setTimeout(checkUpdate, 1500)).catch(() => {});
+if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
+if (isSecureContext && self.caches) for (const s of [2, 25, 90]) setTimeout(() => checkUpdate(), s * 1000);
