@@ -28,6 +28,8 @@ export function parse(f, siblings = () => 0) {
   n = tidy(n).replace(/\[(S\d{1,2} ?E\d{1,3}|\d{1,3})(?:v\d)?\]/gi, ' - $1 ').replace(/[[{][^\]}]*[\]}]/g, ' ').replace(/\(([^)]*)\)/g, (all, x) => JUNK.test(x) ? ((x.match(/(19|20)\d\d(?!p)/) || [''])[0] && ` (${x.match(/(19|20)\d\d(?!p)/)[0]}) `) : all).replace(/\s+/g, ' ').trim() || raw;
   const [d1, d2] = (f.up || ['', '']).map(tidy), sd = SEASON.exec(d1), dirS = sd ? +(sd[1] || sd[2] || sd[3]) : /^specials?$/i.test(d1) ? 0 : null;
   const junkAhead = `(?=\\s*(?:$|-|\\(|:|${JUNK.source}))`;
+  // V3 beats V2, and a repack beats the first try. An alternate cut isn't the same episode.
+  const ver = +(/(?:^|[\s[(\d])v(\d)(?=[\s\])]|$)/i.exec(raw)?.[1] || 1) + (/\b(repack|proper|rerip)\b/i.test(raw) ? .5 : 0), alt = /\balt(ernate|ernative)?\b/i.test(raw);
   let m, t = null, s = null, e = null, rest = '';
   const take = (title, S, E, after) => { t = title; s = S; e = E; rest = after || ''; };
   if (m = /^(.*?)[\s\-(]*\bS(\d{1,2})\s?[-x]?\s?EP?\s?(\d{1,3})(.*)$/i.exec(n)) take(m[1], +m[2], +m[3], m[4]);
@@ -37,7 +39,7 @@ export function parse(f, siblings = () => 0) {
   else if (m = /^(.*?)[\s\-(]*\b(?:S|season )(\d{1,2})\s*-?\s+(\d{1,3})\b(.*)$/i.exec(n)) take(m[1], +m[2], +m[3], m[4]);
   else if (m = /^(.*?)[\s\-(]*(?:\b(?:ep|episode|e)\s?|#)(\d{1,4})\b(.*)$/i.exec(n)) take(m[1], dirS, +m[2], m[3]);
   else if ((m = new RegExp(`^(.+?)\\s+-\\s*(\\d{1,4})(½)?(?:\\s?v\\d)?${junkAhead}(.*)$`, 'i').exec(n)) && !isYear(m[2]) && (m[2].length > 1 || dirS !== null || siblings(norm(m[1])) >= 6))
-    take(m[1], m[3] ? 0 : dirS, +m[2] + (m[3] ? .5 : 0), n.slice(m[0].length - m[m.length - 1].length));
+    take(m[1], dirS, +m[2] + (m[3] ? .5 : 0), n.slice(m[0].length - m[m.length - 1].length));
   else if ((m = /^0*(\d{1,3})\b(?!\s*(?:p|years|days)\b)[\s\-–)]*(.*)$/i.exec(n)) && (dirS !== null || (!PLAIN.test(d1) && siblings('#' + f.dir) >= 3))) take('', dirS, +m[1], m[2]);
   else if ((m = new RegExp(`^(.+?)\\s+(0\\d{3}|\\d{1,3})(?:\\s?v\\d)?${junkAhead}(.*)$`, 'i').exec(n)) && (/^0\d/.test(m[2]) || dirS !== null || siblings(norm(m[1])) >= 6)) take(m[1], dirS, +m[2], n.slice(m[0].length - m[m.length - 1].length));
   else if (dirS !== null) take('', dirS, null, n);
@@ -45,11 +47,13 @@ export function parse(f, siblings = () => 0) {
   if (t !== null) {
     let r = cut(t);
     if (!r.title) { const up = [d1, d2].find(x => x && !PLAIN.test(x) && !/^(season|series|s)\s*\d|^specials?$/i.test(x)) || ''; r = cut(up.replace(/[[{][^\]}]*[\]}]/g, ' ').replace(/\s*-?\s*\b(season|s)\s*\d.*$/i, '')); }
-    if (r.title) return { type: 's', ...edit(r), s, e, rest: cut(rest).title };
+    if (r.title) return { type: 's', ...edit(r), s, e: alt && e !== null && e % 1 === 0 ? e + .1 : e, rest: cut(rest).title.replace(/^alt(ernate|ernative)?( cut)?$/i, ''), ver, alt };
   }
   const r = cut(n); if (!r.year) r.year = cut(raw).year;
-  return { type: 'm', ...edit({ title: r.title || raw, year: r.year }), s: null, e: null, rest: '' };
+  return { type: 'm', ...edit({ title: r.title || raw, year: r.year }), s: null, e: null, rest: '', ver, alt };
 }
+// Folder names worth trying as a title.
+export const folders = f => (f.up || []).map(x => String(x || '').replace(/[._]+/g, ' ').trim()).filter(x => x && !PLAIN.test(x) && !SEASON.test(x) && !/^specials?$/i.test(x)).map(x => cut(x.replace(/[[{][^\]}]*[\]}]/g, ' '))).filter(x => x.title);
 function edit(r) {
   const m = EDIT.exec(r.title); if (!m || !m.index) return { ...r, edit: '' };
   return { ...r, title: r.title.slice(0, m.index).replace(/[\s\-–:,(]+$/, ''), edit: /re/i.test(m[1]) ? 'Recut' : 'Fan Edit' };
@@ -91,13 +95,13 @@ export function alike(a, b) {
 
 /* ---- which season and episode each file is ---- */
 // eps: { "season.episode": [name] } from the database. items: [{ f, g }] with g from parse().
-export function place(items, eps, fan, name) {
+function placeNumbered(items, eps, fan, name) {
   if (fan) {
     const arcs = ARCS[norm(name)];
     return items.map(({ f, g }) => {
       if (g.e === null) return { f, ok: false };
-      if (g.e % 1 || g.s === 0) return { f, ok: true, s: 0, e: g.e };
-      const i = arcs ? arcs.findIndex(a => g.e >= a[0] && g.e <= a[1]) : -1;
+      if (g.s === 0) return { f, ok: true, s: 0, e: g.e };
+      const whole = Math.floor(g.e), i = arcs ? arcs.findIndex(a => whole >= a[0] && whole <= a[1]) : -1;   // 5.5 goes right after 5
       return { f, ok: true, s: i >= 0 ? i + 1 : g.s ?? 1, e: g.e };
     });
   }
@@ -116,8 +120,24 @@ export function place(items, eps, fan, name) {
     if (g.s !== null && g.e !== null) {
       if (!list.length || has[`${g.s}.${g.e}`]) at = [g.s, g.e];
       else { const n = straight(g.e); at = named(g) || (n && (g.s === 1 || n[0] === g.s) ? n : [g.s, g.e]); }
-    } else if (g.e !== null) at = g.e % 1 ? [0, g.e] : named(g) || (g.e > 0 && straight(g.e)) || [g.e ? 1 : 0, g.e];
+    } else if (g.e !== null) at = g.e % 1 && !g.alt ? [0, g.e] : named(g) || (g.e > 0 && straight(g.e)) || [g.e ? 1 : 0, g.e];
     else at = named(g);
     return at ? { f, ok: true, s: at[0], e: at[1] } : { f, ok: false };
   });
+}
+
+// Everything gets a place. Files without a number follow name order: as the season's episodes if the
+// count fits, otherwise at the end under Specials.
+export function place(items, eps, fan, name) {
+  const out = placeNumbered(items.map(({ f, g }) => ({ f, g: g.alt && !fan && g.e !== null ? { ...g, e: Math.floor(g.e) } : g })), eps, fan, name);
+  items.forEach(({ g }, i) => { if (g.alt && !fan && out[i].ok && g.e !== null) out[i].e += .1; });
+  const left = out.map((x, i) => [x, items[i].g]).filter(([x]) => !x.ok).sort((a, b) => a[0].f.name.localeCompare(b[0].f.name, undefined, { numeric: true })), bySeason = {};
+  for (const [x, g] of left) (bySeason[g.s ?? 1] ||= []).push(x);
+  let extra = 0;
+  for (const s in bySeason) {
+    const l = bySeason[s], taken = out.some(x => x.ok && x.s === +s), size = Object.keys(eps || {}).filter(k => k.startsWith(s + '.')).length;
+    const fits = !fan && +s > 0 && !taken && l.length > 1 && (!size || l.length <= size);
+    l.forEach((x, i) => Object.assign(x, { ok: true, loose: true, s: fits ? +s : 0, e: fits ? i + 1 : 100 + extra++ }));
+  }
+  return out;
 }

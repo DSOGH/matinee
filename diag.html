@@ -1,8 +1,0 @@
-<!doctype html><title>Range check</title><pre id="o">running</pre><script type="module">
-const U='https://www.googleapis.com/',A={Authorization:'Bearer fake'},one={Range:'bytes=0-99'},multi={Range:'bytes=0-9,20-29'};
-const T=[['list, auth only',U+'drive/v3/files?pageSize=1',A],['media, auth only',U+'drive/v3/files/abc?alt=media',A],['media, auth + simple range (not preflighted in Chrome)',U+'drive/v3/files/abc?alt=media',{...A,...one}],
-['media, auth + range in preflight',U+'drive/v3/files/abc?alt=media',{...A,...multi}],['media, X-Goog range style',U+'drive/v3/files/abc?alt=media',{...A,'X-Test-Nope':'1'}],
-['download path, range in preflight',U+'download/drive/v3/files/abc?alt=media',{...A,...multi}],['content host, range in preflight','https://content.googleapis.com/drive/v3/files/abc?alt=media',{...A,...multi}],
-['v2, range in preflight',U+'drive/v2/files/abc?alt=media',{...A,...multi}],['drive host',"https://drive.googleapis.com/drive/v3/files/abc?alt=media",{...A,...multi}]];
-const out=[navigator.userAgent];for(const [n,u,h] of T){try{const r=await fetch(u,{headers:h,cache:'no-store'});out.push(n+' -> '+r.status+' '+(await r.text()).slice(0,60).replace(/\s+/g,' '))}catch(e){out.push(n+' -> BLOCKED '+e)}o.textContent=out.join('\n')}o.textContent+='\ndone';
-</script>

@@ -1,7 +1,7 @@
 import { Engine, ByteStore, blobStore, parseSubs, PlayError } from './engine.js';
-import { norm, parse as readName, prefixes, alike, place, HOME, ARCS } from './match.js';
+import { norm, parse as readName, prefixes, alike, place, folders, HOME, ARCS } from './match.js';
 
-const VERSION = 'December 29, 2026 (b)';   // shown in Settings
+const VERSION = 'December 29, 2026 (c)';   // shown in Settings
 
 /* What this page is running, so it can tell when the website has something newer. */
 const CODE = ['./', 'style.css', 'app.js', 'engine.js', 'match.js', 'link.gs', 'manifest.webmanifest'], EXTRA = ['vendor/mediabunny.js', 'icons/icon-180.png'];
@@ -15,7 +15,7 @@ const hue = s => { let h = 7; for (const c of String(s)) h = (h * 31 + c.charCod
 const clock = s => { s = Math.max(0, Math.floor(s || 0)); const h = Math.floor(s / 3600), m = Math.floor(s / 60) % 60; return (h ? h + ':' + String(m).padStart(2, '0') : m) + ':' + String(s % 60).padStart(2, '0'); };
 const mins = s => { const m = Math.max(1, Math.round(s / 60)); return m < 60 ? `${m} min` : `${Math.floor(m / 60)} hr${m % 60 ? ` ${m % 60} min` : ''}`; };
 const gb = n => n > 1e9 ? (n / 1e9).toFixed(1) + ' GB' : Math.round(n / 1e6) + ' MB';
-const pic = u => /^https:\/\//.test(u || '') ? esc(u) : '';
+const pic = u => /^(https:\/\/|blob:)/.test(u || '') ? esc(u) : '';
 const big = u => (u || '').replace('/poster/small/', '/poster/medium/');
 const wait = ms => new Promise(r => setTimeout(r, ms));
 let tt; const toast = (t, ms = 2600) => { const e = $('#toast'); e.textContent = t; e.classList.add('on'); clearTimeout(tt); tt = setTimeout(() => e.classList.remove('on'), ms); };
@@ -28,7 +28,7 @@ const put = async (k, v) => { const d = await db; return d && new Promise(r => {
 
 // m: file -> [type, titleId, season, episode, changed, name, year]   type: m movie, s show, x hidden, o other
 // p: file -> [position, length, changed, watched]
-const S = { link: '', files: {}, subs: [], m: {}, p: {}, meta: {}, tried: {}, guess: {}, prefs: {}, synced: 0 };
+const S = { link: '', files: {}, subs: [], m: {}, p: {}, meta: {}, tried: {}, guess: {}, art: {}, prefs: {}, synced: 0 };
 const KEYS = Object.keys(S);
 const later = {}; const save = k => { clearTimeout(later[k]); later[k] = setTimeout(() => put(k, S[k]), 250); };
 
@@ -46,22 +46,48 @@ function token(fresh) {
   if (tok && !fresh && Date.now() - tok.at < 45 * 6e4) return tok.t;
   return tokP ||= askLink('token').then(d => { if (!d.token) throw new LinkError('The link didn’t return access.'); tok = { t: d.token, at: Date.now() }; return tok.t; }).finally(() => { tokP = null; });
 }
-async function drive(path, opt = {}, again) {
-  const t = await token(again);
-  const r = await fetch('https://www.googleapis.com/drive/v3/' + path, { ...opt, headers: { ...opt.headers, Authorization: 'Bearer ' + t } });
-  if (r.ok) return r;
-  if (r.status === 401 && !again) return drive(path, opt, true);
-  const why = (await r.json().catch(() => ({}))).error || {}, code = why.errors?.[0]?.reason || '';
-  let msg = why.message || 'Google Drive error ' + r.status, fatal = r.status < 500 && r.status !== 429 && !/rateLimit/i.test(code) && r.status !== 401;
-  if (/accessNotConfigured|SERVICE_DISABLED/.test(code + JSON.stringify(why))) msg = 'Step 2 was missed: add “Google Drive API” under Services in your script, then deploy again.';
-  else if (r.status === 404) msg = 'This file isn’t in your Drive anymore.';
-  else if (/downloadQuota/i.test(code)) msg = 'Google paused downloads of this file for now because it was played a lot. Try again later.';
-  throw Object.assign(new Error(msg), { fatal });
+const HOSTS = ['https://www.googleapis.com/drive/v3/', 'https://content.googleapis.com/drive/v3/'];
+function driveError(status, text) {
+  let why = {}; try { why = JSON.parse(text).error || {}; } catch {}
+  const code = why.errors?.[0]?.reason || '';
+  let msg = why.message || 'Google Drive error ' + status, fatal = status < 500 && status !== 429 && status !== 401 && !/rateLimit/i.test(code);
+  if (/accessNotConfigured|SERVICE_DISABLED/.test(code + text)) msg = 'Step 2 was missed: add “Google Drive API” under Services in your script, then deploy again.';
+  else if (status === 404) msg = 'This file isn’t in your Drive anymore.';
+  else if (/downloadQuota/i.test(code)) msg = 'Google paused downloads of this file for now because it was downloaded a lot. In Google Drive, make a copy of it and play the copy, or try again tomorrow.';
+  else if (/abus/i.test(code)) msg = 'Google flagged this file and won’t let apps download it.';
+  else if (/cannotDownload|insufficientFilePermissions/i.test(code)) msg = 'The person who shared this file turned off downloads.';
+  return Object.assign(new Error(msg), { fatal, status, reason: code || status });
 }
-const driveStore = f => new ByteStore(f.size, async (s, e, signal) => {
-  const r = await drive(`files/${encodeURIComponent(f.id)}?alt=media&supportsAllDrives=true`, { headers: { Range: `bytes=${s}-${e - 1}` }, signal });
-  if (r.status !== 206 && s > 0) throw new Error('Drive ignored the range');
-  return r.body;
+async function drive(path, opt = {}, again, host = 0) {
+  const t = await token(again);
+  const r = await fetch(HOSTS[host] + path, { ...opt, cache: 'no-store', headers: { ...opt.headers, Authorization: 'Bearer ' + t } });
+  if (r.ok) return r;
+  if (r.status === 401 && !again) return drive(path, opt, true, host);
+  throw driveError(r.status, await r.text().catch(() => ''));
+}
+// Four ways to get a piece of a video. If one fails on this phone, the next try uses another,
+// and the one that works is remembered.
+let route = 0, shownAt = 0, noRange = false; const WAYS = ['stream', 'piece', 'stream 2', 'piece 2'];
+const driveStore = f => new ByteStore(f.size, async (s, e, signal, tries = 0) => {
+  const soon = 900 - (Date.now() - shownAt); if (soon > 0) await wait(soon);   // iOS drops requests made the instant an app wakes
+  const way = (route + tries) % 4, host = way > 1 ? 1 : 0, path = `files/${encodeURIComponent(f.id)}?alt=media&supportsAllDrives=true`, good = () => { route = way; };
+  const missed = () => { noRange = true; return new Error('Got the whole file instead of a piece'); };
+  try {
+    if (way % 2 === 0) {
+      const r = await drive(path, { headers: { Range: `bytes=${s}-${e - 1}` }, signal }, false, host);
+      if (r.status !== 206 && s > 0) { r.body?.cancel().catch(() => {}); throw missed(); }
+      return { body: r.body, good };
+    }
+    const end = Math.min(e, s + (2 << 20)), t = await token(tries > 4);
+    const buf = await new Promise((ok, no) => {
+      const x = new XMLHttpRequest(); x.open('GET', HOSTS[host] + path); x.responseType = 'arraybuffer'; x.timeout = 40000;
+      x.setRequestHeader('Authorization', 'Bearer ' + t); x.setRequestHeader('Range', `bytes=${s}-${end - 1}`);
+      x.onload = () => x.status === 206 || (x.status === 200 && s === 0) ? ok(x.response) : x.status === 200 ? no(missed()) : no(driveError(x.status, new TextDecoder().decode(x.response || new ArrayBuffer(0))));
+      x.onerror = () => no(new Error('Blocked or dropped')); x.ontimeout = () => no(new Error('Too slow')); x.onabort = () => no(new DOMException('stopped', 'AbortError'));
+      signal.addEventListener('abort', () => x.abort(), { once: true }); x.send();
+    });
+    return { body: new Blob([buf]).stream(), end: s + buf.byteLength, good };
+  } catch (x) { if (x.status === 401) tok = null; x.where ||= WAYS[way]; throw x; }
 });
 async function listAll(q, fields) {
   let out = [], page = '';
@@ -100,7 +126,7 @@ async function sync(loud) {
     if (cloud) for (const [k, t] of [['m', 4], ['p', 2]]) for (const id in cloud[k] || {}) if (!S[k][id] || cloud[k][id][t] > S[k][id][t]) S[k][id] = cloud[k][id];
     takePrefs();
     ['files', 'subs', 'm', 'p', 'synced'].forEach(save);
-    render(); await autoMatch(); askGuesses(); await fillMeta();
+    render(); const sorted = await autoMatch(); render(); if (sorted && !loud) toast(`Sorted ${sorted} video${sorted > 1 ? 's' : ''}`, 4000); await fillMeta();
     if (loud) toast('Your library is up to date');
   } catch (e) { if (loud || !Object.keys(S.files).length) toast(e.message, 5000); }
   finally { syncing = false; render(); }
@@ -188,66 +214,105 @@ function choose(g, hits) {
   return { hit: top.h, sure };
 }
 const keyOf = g => g.type + '|' + norm(g.title) + (g.type === 'm' ? '|' + g.year : '') + (g.edit ? '~' + g.edit : '');
-// Puts files under a title. Seasons and episodes come from the names; anything unclear stays behind.
+// Puts files under a title. Seasons and episodes come from the names.
 async function settle(files, type, hit, fan) {
   const h = variant(hit, type === 's' ? fan : '');
   if (type === 'm') { files.forEach(f => assign(f, 'm', h)); return files.length; }
-  const m = await meta('s', hit.id), out = place(files.map(f => ({ f, g: parse(f) })), m?.eps, !!fan, h.name);
-  let n = 0; for (const x of out) if (x.ok) { assign(x.f, 's', h, x.s, x.e); n++; } else S.tried[x.f.id] = Date.now();
-  save('tried'); return n;
+  const m = await meta('s', hit.id);
+  for (const x of place(files.map(f => ({ f, g: parse(f) })), m?.eps, !!fan, h.name)) assign(x.f, 's', h, x.s, x.e);
+  return files.length;
+}
+// Tries the name, then the folder it's in, then a shorter name, then movie instead of show.
+async function hunt(g, list) {
+  let hits = await find(g.type, g.title), got = choose(g, hits); if (got) return { ...got, type: g.type };
+  const strict = (h, title) => { const x = choose({ ...g, title }, h); return x && alike(title, x.hit.name) >= .9 ? { ...x, sure: false, type: g.type } : null; };
+  if (g.type === 's' || list.length < 3) for (const d of folders(list[0])) if ((got = strict(await find(g.type, d.title), d.title))) return got;
+  const w = g.title.split(' ');
+  for (let n = w.length - 1; n >= Math.max(2, w.length - 3); n--) { const t = w.slice(0, n).join(' '); if ((got = strict((await lookup(g.type, t)).map((h, n) => ({ ...h, n })), t))) return got; }
+  if (g.type === 's' && list.length === 1) { const x = choose({ ...g, type: 'm' }, await find('m', g.title)); if (x && alike(g.title, x.hit.name) >= .9) return { ...x, sure: false, type: 'm' }; }
+  return null;
 }
 async function autoMatch() {
-  if (S.tried.v !== 2) S.tried = { v: 2 };                 // the reader got better, so look again
-  for (const k in S.guess) { const g = S.guess[k]; g.ids = g.ids.filter(id => S.files[id] && (!S.m[id] || S.m[id][1] === base(g.hit.id) && g.fan)); if (!g.ids.some(id => !S.m[id])) delete S.guess[k]; }
-  const waiting = new Set(Object.values(S.guess).flatMap(g => g.ids)), groups = {}, known = {};
+  const week = Date.now() - 7 * 864e5, groups = {}, known = {}; let n = 0, sorted = 0;
+  if (S.tried.v !== 3) { S.tried = { v: 3 }; S.guess = {}; await resort(); }   // the sorter got better, so go over everything once
   for (const f of Object.values(S.files)) {
     const m = S.m[f.id], g = parse(f);
-    if (m) { if (m[0] === 's' && g.type === 's' && /^tt/.test(m[1])) (known[keyOf(g)] ||= []).push([f, m]); continue; }
-    if (g.type === 'm' && (HOME.test(f.name) || (f.dur && f.dur < 480))) { S.m[f.id] = ['o', '', 0, 0, 1, '', 0]; continue; }
-    if (waiting.has(f.id) || S.tried[f.id] > Date.now() - 7 * 864e5) continue;
+    if (m && !loose(f.id)) { if (m[0] === 's' && g.type === 's' && /^tt/.test(m[1])) (known[keyOf(g)] ||= []).push(m); continue; }
+    if (m?.[0] === 'u' || (m && S.tried[f.id] > week)) continue;
+    if (!m && g.type === 'm' && (HOME.test(f.name) || (f.dur && f.dur < 480))) { S.m[f.id] = ['o', '', 0, 0, 1, '', 0]; continue; }
     (groups[keyOf(g)] ||= { g, list: [] }).list.push(f);
   }
   save('m');
-  let n = 0;
   await pool(Object.entries(groups), 4, async ([key, { g, list }]) => {
     try {
-      // You already said what this show is, so new episodes just join it.
-      const mine = known[key]?.find(([, m]) => !!g.edit === m[1].includes('~'))?.[1];
-      if (mine) { await settle(list, 's', { id: base(mine[1]), name: g.edit ? mine[5].replace(new RegExp(` ${g.edit}$`), '') : mine[5], year: mine[6] }, g.edit); return; }
-      const got = choose(g, await find(g.type, g.title));
-      if (!got) list.forEach(f => { S.tried[f.id] = Date.now(); });
-      else if (got.sure) await settle(list, g.type, got.hit, '');
-      else {
-        const id = g.type + '|' + variant(got.hit, g.edit).id, was = S.guess[id];
-        const moved = g.edit ? (known[key] || []).filter(([, m]) => m[1] === got.hit.id).map(([f]) => f.id) : [];
-        await meta(g.type, got.hit.id);
-        S.guess[id] = { type: g.type, hit: { id: got.hit.id, name: got.hit.name, year: got.hit.year, poster: got.hit.poster }, fan: g.edit, ids: [...new Set([...(was?.ids || []), ...list.map(f => f.id), ...moved])], seen: false };
+      // You already have this show, so new episodes just join it.
+      const mine = known[key]?.find(m => !!g.edit === m[1].includes('~'));
+      if (mine) { await settle(list, 's', { id: base(mine[1]), name: g.edit ? mine[5].replace(new RegExp(` ${g.edit}$`), '') : mine[5], year: mine[6] }, g.edit); sorted += list.length; return; }
+      const got = await hunt(g, list);
+      if (got) {
+        const fan = got.type === 's' ? g.edit : '', h = variant(got.hit, fan);
+        await settle(list, got.type, got.hit, fan);
+        if (!got.sure) { const id = got.type + '|' + h.id; S.guess[id] = { type: got.type, hit: { id: got.hit.id, name: got.hit.name, year: got.hit.year, poster: got.hit.poster }, fan, ids: [...new Set([...(S.guess[id]?.ids || []), ...list.map(f => f.id)])] }; }
+      } else {
+        // Nothing fits, so it still gets sorted under its own name, and is looked up again next week.
+        const plain = { id: `auto:${g.type}${norm(g.title)}${g.year || ''}`, name: g.title, year: g.year };
+        await settle(list, g.type, plain, g.type === 's' ? g.edit : ''); list.forEach(f => { S.tried[f.id] = Date.now(); });
       }
-    } catch {} finally { if (++n % 6 === 0) render(); }
+      sorted += list.length;
+    } catch (x) { console.warn(x); } finally { if (++n % 6 === 0) render(); }
   });
-  save('tried'); save('guess');
+  carrySpots(); save('tried'); save('guess'); return sorted;
+}
+// Puts episodes of shows you already have in the right order again. With all=false it only touches
+// shows that are clearly mixed up: two different numbers in one spot, or a fan edit under the original.
+async function resort(all) {
+  const shows = {}; let n = 0;
+  for (const f of Object.values(S.files)) { const m = S.m[f.id]; if (m?.[0] === 's') (shows[m[1]] ||= []).push(f); }
+  for (const id in shows) {
+    const list = shows[id], fans = list.filter(f => parse(f).edit && !id.includes('~') && /^tt/.test(id)), rest = list.filter(f => !fans.includes(f)), m0 = S.m[list[0].id];
+    if (fans.length) await settle(fans, 's', { id, name: m0[5], year: m0[6] }, parse(fans[0]).edit), n += fans.length;
+    const spots = {}; const mixed = rest.some(f => { const m = S.m[f.id], g = parse(f), k = m[2] + '.' + m[3]; if (g.e === null) return false; const clash = k in spots && spots[k] !== g.s + '.' + g.e; spots[k] = g.s + '.' + g.e; return clash; });
+    const todo = rest.filter(f => parse(f).e !== null || parse(f).rest);
+    if (todo.length && (all || mixed)) {
+      const eps = id.includes('~') ? null : (await meta('s', id))?.eps;
+      for (const x of place(todo.map(f => ({ f, g: parse(f) })), eps, id.includes('~'), m0[5])) if (!x.loose && (S.m[x.f.id][2] !== x.s || S.m[x.f.id][3] !== x.e)) { const m = [...S.m[x.f.id]]; m[2] = x.s; m[3] = x.e; m[4] = Date.now(); S.m[x.f.id] = m; mark('m', x.f.id); n++; }
+    }
+  }
+  return n;
 }
 async function fillMeta() { let n = 0; await pool(titles().filter(t => !S.meta[base(t.id)]), 4, async t => { await meta(t.type, t.id); if (++n % 6 === 0) render(); }); }
 
 /* ================= library ================= */
+// Older copies of the same episode step aside: higher version first, then newest upload, then biggest.
+const newer1 = (a, b) => (parse(b).ver || 1) - (parse(a).ver || 1) || b.at - a.at || b.size - a.size;
+const natural = (a, b) => a.name.localeCompare(b.name, undefined, { numeric: true });
 function titles() {
   const by = {};
   for (const f of Object.values(S.files)) {
     const m = S.m[f.id]; if (!m || (m[0] !== 'm' && m[0] !== 's')) continue;
-    const t = by[m[1]] ||= { id: m[1], type: m[0], name: m[5], year: m[6], files: [], at: 0 };
+    const t = by[m[1]] ||= { id: m[1], type: m[0], name: m[5], year: m[6], files: [], old: {}, at: 0 };
     t.files.push({ ...f, s: m[2], e: m[3] }); t.at = Math.max(t.at, f.at);
   }
   return Object.values(by).map(t => {
-    let x = S.meta[base(t.id)] || {}; const tt = base(t.id);
+    let x = S.meta[base(t.id)] || {}; const tt = base(t.id), art = artURL[t.id] || {};
     if (tt !== t.id) x = { ...x, name: t.name, logo: '', eps: {} };
-    t.files.sort((a, b) => a.s - b.s || a.e - b.e || b.size - a.size);
-    return { genres: [], cast: [], eps: {}, text: '', ...x, ...t, name: x.name || t.name, year: x.year || t.year, poster: x.poster || (/^tt/.test(tt) ? `https://images.metahub.space/poster/small/${tt}/img` : ''), bg: x.bg || (/^tt/.test(tt) ? `https://images.metahub.space/background/medium/${tt}/img` : '') };
+    if (t.type === 's') {
+      const spot = {}; for (const f of t.files) (spot[`${f.s}.${f.e}`] ||= []).push(f);
+      t.files = Object.values(spot).map(l => { if (l.length > 1) { l.sort(newer1); t.old[l[0].id] = l.slice(1); } return l[0]; });
+    }
+    t.files.sort((a, b) => (a.s || 999) - (b.s || 999) || a.e - b.e || newer1(a, b) || natural(a, b));
+    return { genres: [], cast: [], eps: {}, text: '', ...x, ...t, name: x.name || t.name, year: x.year || t.year, logo: x.logo, poster: art.p || x.poster || (/^tt/.test(tt) ? `https://images.metahub.space/poster/small/${tt}/img` : ''), bg: art.b || x.bg || (/^tt/.test(tt) ? `https://images.metahub.space/background/medium/${tt}/img` : art.p || '') };
   });
 }
+// When a newer copy takes over, it picks up where you were in the old one.
+function carrySpots() { for (const t of titles()) for (const id in t.old) if (!S.p[id]) { const p = t.old[id].map(f => S.p[f.id]).filter(Boolean).sort((a, b) => b[2] - a[2])[0]; if (p) { S.p[id] = [...p]; mark('p', id); } } }
+const epNum = f => f.s === 0 && f.e >= 100 ? '' : f.e % 1 && Math.abs(f.e % 1 - .1) < .01 ? String(Math.floor(f.e)) : String(+(+f.e).toFixed(1));
+const tag = f => f.s === 0 ? 'Special' + (epNum(f) ? ' ' + epNum(f) : '') : `S${f.s} E${epNum(f)}`;
 const titleOf = id => titles().find(t => t.id === id);
-const unmatched = () => Object.values(S.files).filter(f => !S.m[f.id]).sort((a, b) => b.at - a.at);
+const loose = id => { const m = S.m[id]; return !m || m[0] === 'u' || (m[1] || '').startsWith('auto:'); };   // no real cover yet
+const unmatched = () => Object.values(S.files).filter(f => loose(f.id)).sort((a, b) => b.at - a.at);
 const frac = f => { const p = S.p[f.id]; return !p ? 0 : p[3] ? 1 : p[1] ? p[0] / p[1] : 0; };
-const epName = (t, f) => t.eps?.[`${f.s}.${f.e}`]?.[0] || (parse(f).rest || `Episode ${f.e}`);
+const epName = (t, f) => t.eps?.[`${f.s}.${f.e}`]?.[0] || parse(f).rest || (parse(f).alt ? 'Alternate cut' : epNum(f) ? `${f.s ? 'Episode' : 'Special'} ${epNum(f)}` : f.name.replace(/\.[a-z0-9]{2,4}$/i, '').replace(/[[{][^\]}]*[\]}]/g, '').replace(/[._]+/g, ' ').trim());
 // What the Play button should start.
 function upNext(t) {
   if (t.type === 'm') { const f = t.files.slice().sort((a, b) => (S.p[b.id]?.[2] || 0) - (S.p[a.id]?.[2] || 0))[0]; return { f, on: frac(f) > 0 && frac(f) < 1, at: S.p[f.id]?.[2] || 0 }; }
@@ -264,27 +329,27 @@ const poster = (t, bar) => `<button class="poster" data-open="${esc(t.id)}" aria
 const rail = (name, items, more) => items ? `<section class="row"><header><h3>${esc(name)}</h3>${more ? `<button data-tab="${more}">See all</button>` : ''}</header><div class="rail">${items}</div></section>` : '';
 const still = ({ t, f }) => {
   const p = S.p[f.id], left = p && !p[3] ? p[1] - p[0] : 0, ep = t.type === 's';
-  return `<button class="still" data-play="${esc(f.id)}" style="--h:${hue(t.name)}"><img loading="lazy" src="${pic(ep && t.eps?.[`${f.s}.${f.e}`]?.[1] || t.bg)}" alt=""><span class="tag glass">${ico('play')}<b>${esc(t.name)}</b><small>${ep ? `S${f.s} E${f.e}${left ? ' · ' : ''}` : ''}${left ? mins(left) + ' left' : ep ? ' · Up next' : ''}</small>${left ? `<span class="bar"><i style="width:${frac(f) * 100}%"></i></span>` : ''}</span></button>`;
+  return `<button class="still" data-play="${esc(f.id)}" style="--h:${hue(t.name)}"><img loading="lazy" src="${pic(ep && t.eps?.[`${f.s}.${f.e}`]?.[1] || t.bg)}" alt=""><span class="tag glass">${ico('play')}<b>${esc(t.name)}</b><small>${ep ? `${tag(f)}${left ? ' · ' : ''}` : ''}${left ? mins(left) + ' left' : ep ? ' · Up next' : ''}</small>${left ? `<span class="bar"><i style="width:${frac(f) * 100}%"></i></span>` : ''}</span></button>`;
 };
 const logo = t => pic(t.logo) ? `<img class="logo" src="${pic(t.logo)}" alt="${esc(t.name)}">` : `<h2>${esc(t.name)}</h2>`;
 const facts = (...a) => `<div class="facts">${a.filter(Boolean).map(x => `<span>${esc(x)}</span>`).join('')}</div>`;
-const playLabel = (t, n) => (n.on && S.p[n.f.id] && !S.p[n.f.id][3] ? 'Resume' : 'Play') + (t.type === 's' ? ` S${n.f.s} E${n.f.e}` : '');
+const playLabel = (t, n) => (n.on && S.p[n.f.id] && !S.p[n.f.id][3] ? 'Resume' : 'Play') + (t.type === 's' ? ' ' + tag(n.f) : '');
 let amb = ''; const ambient = u => { u = pic(u); if (u === amb) return; amb = u; $('#ambient').innerHTML = u ? `<img src="${u}" alt="">` : ''; };
 
 /* ================= screens ================= */
 let tab = 'home', genre = '', query = '', pages = {};
 const gear = `<button class="glass round" data-go="settings" aria-label="Settings">${ico('gear')}</button>`;
-const guesses = () => Object.entries(S.guess).filter(([, g]) => g.ids.some(id => S.files[id]));
+const guesses = () => Object.entries(S.guess).map(([k, g]) => [k, { ...g, ids: g.ids.filter(id => S.files[id] && S.m[id]?.[1] === variant(g.hit, g.fan).id) }]).filter(([, g]) => g.ids.length);
 function nudge() {
-  const g = guesses(), held = new Set(g.flatMap(([, x]) => x.ids)), n = unmatched().filter(f => !held.has(f.id)).length;
+  const g = guesses().length, n = new Set(unmatched().map(f => keyOf(parse(f)))).size;
   const card = (go, k, b, s) => `<button class="nudge glass" data-go="${go}"><em>${k}</em><div><b>${b}</b><small>${s}</small></div>${ico('chev')}</button>`;
-  return (g.length ? card('review', g.length, g.length === 1 ? 'Is this right?' : 'Are these right?', `Best guess for ${held.size} video${held.size === 1 ? '' : 's'}`) : '') + (n ? card('sort', n, n === 1 ? 'Video needs a cover' : 'Videos need a cover', 'Tap to choose the movie or show') : '');
+  return (g ? card('review', g, 'Sorted by best guess', 'Take a quick look when you like') : '') + (n ? card('sort', n, 'Without a cover', 'Tap to choose, or add your own') : '');
 }
 const screens = {
   home() {
     const ts = titles(), on = watching(ts), fresh = ts.slice().sort((a, b) => b.at - a.at);
     if (!ts.length) return `<div class="view"><div class="head"><h1>Flicks</h1>${gear}</div>${nudge()}<div class="empty">${syncing ? '<div class="spinner"></div><b>Looking through your Drive</b>Covers will appear here as they’re found.' : '<b>No movies yet</b>Add videos to your Google Drive and they’ll show up here.<br><button class="solid" data-go="refresh">Check again</button>'}</div></div>`;
-    const top = on[0]?.t || fresh[0], n = upNext(top);
+    const top = on[0]?.t || fresh.find(t => t.bg) || fresh[0], n = upNext(top);
     ambient(top.poster);
     const count = {}; ts.forEach(t => t.genres.forEach(g => (count[g] ||= []).push(t)));
     const gs = Object.entries(count).filter(([, l]) => l.length > 3).sort((a, b) => b[1].length - a[1].length).slice(0, 5);
@@ -310,7 +375,7 @@ const screens = {
   movies: () => screens.list('m'), shows: () => screens.list('s'),
   search: () => `<div class="view"><div class="stick"><label class="field glass">${ico('search')}<input id="q" type="search" enterkeyhint="search" autocomplete="off" autocorrect="off" placeholder="Movies, shows, actors" value="${esc(query)}"><button data-clear aria-label="Clear" ${query ? '' : 'hidden'}>${ico('x')}</button></label></div><div id="hits">${hits()}</div></div>`,
 };
-const az = (a, b) => a.name.replace(/^(the|a|an) /i, '').localeCompare(b.name.replace(/^(the|a|an) /i, ''));
+const az = (a, b) => a.name.replace(/^(the|a|an) /i, '').localeCompare(b.name.replace(/^(the|a|an) /i, ''), undefined, { numeric: true }) || a.year - b.year;
 function hits() {
   const ts = titles(), q = norm(query);
   if (!q) {
@@ -328,7 +393,7 @@ function hits() {
     const who = t.cast.filter(c => (' ' + norm(c)).includes(' ' + q))[0];
     return `<button class="hit" data-open="${esc(t.id)}"><span class="poster" style="--h:${hue(t.name)}"><span class="alt">${esc(t.name)}</span><img src="${pic(t.poster)}" alt=""></span><span><b>${esc(t.name)}</b><small>${esc([t.year, t.type === 's' ? 'Show' : 'Movie', who].filter(Boolean).join(' · '))}</small></span></button>`;
   });
-  const eps = q.length > 2 ? ts.filter(t => t.type === 's').flatMap(t => t.files.filter(f => norm(t.eps?.[`${f.s}.${f.e}`]?.[0]).includes(q)).map(f => `<button class="hit" data-play="${esc(f.id)}"><span class="thumb"><img src="${pic(t.eps[`${f.s}.${f.e}`][1])}" alt=""></span><span><b>${esc(epName(t, f))}</b><small>${esc(t.name)} · S${f.s} E${f.e}</small></span></button>`)).slice(0, 12) : [];
+  const eps = q.length > 2 ? ts.filter(t => t.type === 's').flatMap(t => t.files.filter(f => norm(t.eps?.[`${f.s}.${f.e}`]?.[0]).includes(q)).map(f => `<button class="hit" data-play="${esc(f.id)}"><span class="thumb"><img src="${pic(t.eps[`${f.s}.${f.e}`][1])}" alt=""></span><span><b>${esc(epName(t, f))}</b><small>${esc(t.name)} · ${tag(f)}</small></span></button>`)).slice(0, 12) : [];
   const raw = unmatched().filter(f => norm(f.name).includes(q)).slice(0, 8).map(f => `<button class="hit" data-match="${esc(f.id)}"><span><b>${esc(f.name)}</b><small>Needs a cover</small></span></button>`);
   return found.length + eps.length + raw.length ? found.join('') + (eps.length ? `<section class="row"><header><h3>Episodes</h3></header></section>${eps.join('')}` : '') + raw.join('') : `<div class="empty"><b>No match for “${esc(query)}”</b>Try part of the title or an actor’s name.</div>`;
 }
@@ -429,8 +494,8 @@ function openTitle(id) {
       <div class="blurb ${full ? '' : 'cut'}" data-full><p>${esc(t.text)}</p>${t.genres.length || t.cast.length ? `<small>${esc(t.genres.join(', '))}</small>${t.cast.length ? `<small>With ${esc(t.cast.slice(0, 4).join(', '))}</small>` : ''}` : ''}</div></div>
       <div class="side">${show ? `<section class="row">${ss.length > 1 ? `<div class="chips">${ss.map(s => `<button data-season="${s}" class="${s === season ? 'on' : ''}">${esc(seasonName(t, s))}</button>`).join('')}</div>` : `<header><h3>Episodes</h3></header>`}<div class="eps">${t.files.filter(f => f.s === season && !seen.has(f.e) && seen.add(f.e)).map(f => {
         const x = t.eps?.[`${f.s}.${f.e}`] || [], q = S.p[f.id], z = frac(f);
-        return `<button class="ep" data-play="${esc(f.id)}"><span class="thumb"><img loading="lazy" src="${pic(x[1] || t.bg)}" alt="">${z > 0 && z < 1 ? `<span class="bar"><i style="width:${z * 100}%"></i></span>` : ''}</span><span><b>${f.e}. ${esc(epName(t, f))}</b><small>${z > 0 && z < 1 ? mins(q[1] - q[0]) + ' left' : q?.[1] || f.dur ? mins(q?.[1] || f.dur) : gb(f.size)}</small></span>${z === 1 ? ico('check') : ''}</button>`;
-      }).join('')}</div></section>` : t.files.length > 1 ? `<section class="files"><h3>Versions</h3>${t.files.map(f => `<button class="line" data-play="${esc(f.id)}"><span>${esc(f.name)}<small>${gb(f.size)}${f.h ? ` · ${f.h}p` : ''}</small></span>${ico('play')}</button>`).join('')}</section>` : ''}</div>`;
+        return `<button class="ep" data-play="${esc(f.id)}"><span class="thumb"><img loading="lazy" src="${pic(x[1] || t.bg)}" alt="">${z > 0 && z < 1 ? `<span class="bar"><i style="width:${z * 100}%"></i></span>` : ''}</span><span><b>${epNum(f) ? epNum(f) + '. ' : ''}${esc(epName(t, f))}</b><small>${z > 0 && z < 1 ? mins(q[1] - q[0]) + ' left' : q?.[1] || f.dur ? mins(q?.[1] || f.dur) : gb(f.size)}</small></span>${z === 1 ? ico('check') : ''}</button>`;
+      }).join('')}</div>${Object.keys(t.old).length ? `<p class="olds">${Object.values(t.old).flat().length} older cop${Object.values(t.old).flat().length > 1 ? 'ies' : 'y'} hidden. The newest one plays.</p>` : ''}</section>` : t.files.length > 1 ? `<section class="files"><h3>Versions</h3>${t.files.map(f => `<button class="line" data-play="${esc(f.id)}"><span>${esc(f.name)}<small>${gb(f.size)}${f.h ? ` · ${f.h}p` : ''}</small></span>${ico('play')}</button>`).join('')}</section>` : ''}</div>`;
     el.classList.toggle('split', show || t.files.length > 1);
   };
   Object.assign(stack[stack.length - 1], { draw, id }); draw();
@@ -441,37 +506,81 @@ function openTitle(id) {
     if (e.target.closest('[data-more]')) more(titleOf(id));
   });
 }
+// Your own pictures. Kept on this phone, shrunk so they stay small.
+const artURL = {};
+function useArt() {
+  for (const id in artURL) for (const k in artURL[id]) URL.revokeObjectURL(artURL[id][k]);
+  for (const id in artURL) delete artURL[id];
+  for (const id in S.art) for (const k in S.art[id]) try {
+    const b = atob(S.art[id][k].split(',')[1]), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i);
+    (artURL[id] ||= {})[k] = URL.createObjectURL(new Blob([u], { type: 'image/jpeg' }));
+  } catch {}
+}
+function pickPhoto() {
+  return new Promise(done => {
+    const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.id = 'photo'; i.style.display = 'none'; document.body.append(i);
+    i.onchange = () => { const f = i.files[0]; i.remove(); done(f || null); }; i.oncancel = () => { i.remove(); done(null); }; i.click();
+  });
+}
+async function shrink(file, w, h) {
+  const u = URL.createObjectURL(file), im = new Image();
+  try {
+    await new Promise((ok, no) => { im.onload = ok; im.onerror = no; im.src = u; });
+    const k = Math.max(w / im.naturalWidth, h / im.naturalHeight), c = document.createElement('canvas'); c.width = w; c.height = h;
+    c.getContext('2d').drawImage(im, (w - im.naturalWidth * k) / 2, (h - im.naturalHeight * k) / 2, im.naturalWidth * k, im.naturalHeight * k);
+    return c.toDataURL('image/jpeg', .84);
+  } finally { URL.revokeObjectURL(u); }
+}
+function artSheet(id) {
+  sheet('Change the cover', esc(titleOf(id)?.name), '<div class="opts"></div>', el => {
+    const draw = () => {
+      const t = titleOf(id), a = S.art[id] || {}, im = u => pic(u) ? `<img src="${pic(u)}" alt="">` : '';
+      $('.opts', el).innerHTML = `<div class="arts"><button data-k="p"><span class="poster" style="--h:${hue(t.name)}"><span class="alt">${esc(t.name)}</span>${im(big(t.poster))}</span>Cover</button><button data-k="b"><span class="poster wide" style="--h:${hue(t.name)}">${im(t.bg)}</span>Background</button></div>
+        <button class="line" data-k="p"><span>Choose a cover<small>Tall pictures work best</small></span>${ico('chev')}</button><button class="line" data-k="b"><span>Choose a background<small>Wide pictures work best</small></span>${ico('chev')}</button>
+        ${a.p || a.b ? '<button class="line danger" data-k="x"><span>Go back to the original</span></button>' : ''}`;
+    };
+    draw();
+    el.addEventListener('click', async e => {
+      const k = e.target.closest('[data-k]')?.dataset.k; if (!k) return;
+      if (k === 'x') delete S.art[id];
+      else {
+        const f = await pickPhoto(); if (!f) return;
+        try { (S.art[id] ||= {})[k] = await (k === 'p' ? shrink(f, 600, 900) : shrink(f, 1280, 720)); } catch { toast('Couldn’t open that picture. Try another.'); return; }
+      }
+      save('art'); useArt(); draw(); render(); for (const x of stack) if (x.id === id) x.draw?.();
+      toast(k === 'x' ? 'Original cover is back' : 'Saved');
+    });
+  });
+}
 function more(t) {
   const n = upNext(t), done = frac(n.f) === 1 || (t.type === 'm' && frac(t.files[0]) === 1);
-  sheet(esc(t.name), '', `<button class="line" data-a="seen"><span>${done ? 'Mark as not watched' : t.type === 's' ? `Mark S${n.f.s} E${n.f.e} as watched` : 'Mark as watched'}</span>${ico('check')}</button>
+  sheet(esc(t.name), '', `<button class="line" data-a="seen"><span>${done ? 'Mark as not watched' : t.type === 's' ? `Mark ${tag(n.f)} as watched` : 'Mark as watched'}</span>${ico('check')}</button>
     ${t.type === 's' ? `<button class="line" data-a="all"><span>Mark every episode as watched</span>${ico('check')}</button>` : ''}
+    <button class="line" data-a="art"><span>Change the cover<small>Use your own picture</small></span>${ico('chev')}</button>
     <button class="line" data-a="fix"><span>${t.type === 's' ? 'Wrong show? Choose another' : 'Wrong movie? Choose another'}</span>${ico('chev')}</button>
     <button class="line danger" data-a="hide"><span>Hide from Flicks<small>The file stays in your Drive</small></span></button>`, el => el.addEventListener('click', async e => {
     const a = e.target.closest('[data-a]')?.dataset.a; if (!a) return;
     const setP = (f, w) => { const p = S.p[f.id]; S.p[f.id] = [0, p?.[1] || f.dur || 0, Date.now(), w]; mark('p', f.id); };
     if (a === 'seen') setP(t.type === 's' ? n.f : t.files[0], done ? 0 : 1);
     if (a === 'all') { const now = Date.now(); t.files.forEach((f, i) => { setP(f, 1); S.p[f.id][2] = now + i; }); }
-    if (a === 'hide') { t.files.forEach(f => { S.m[f.id] = ['x', '', 0, 0, Date.now(), '', 0]; mark('m', f.id); }); await back(); await back(); toast('Hidden. Bring it back in Settings.'); return; }
-    await back(); if (a === 'fix') matchSheet(t.type === 's' ? n.f.id : t.files[0].id, t);
+    if (a === 'hide') { [...t.files, ...Object.values(t.old).flat()].forEach(f => { S.m[f.id] = ['x', '', 0, 0, Date.now(), '', 0]; mark('m', f.id); }); await back(); await back(); toast('Hidden. Bring it back in Settings.'); return; }
+    await back(); if (a === 'art') artSheet(t.id); if (a === 'fix') matchSheet(t.type === 's' ? n.f.id : t.files[0].id, t);
   }));
 }
 
 /* ================= choosing what a file is ================= */
 function sortPage() {
   const el = open('layer', ''), draw = () => {
-    const u = unmatched(), o = Object.values(S.files).filter(f => S.m[f.id]?.[0] === 'o');
+    const by = {}; for (const f of unmatched()) (by[keyOf(parse(f))] ||= []).push(f);
+    const u = Object.values(by), o = Object.values(S.files).filter(f => S.m[f.id]?.[0] === 'o');
     const li = f => `<button class="line" data-match="${esc(f.id)}"><span>${esc(f.name)}<small>${esc([f.up?.[0], gb(f.size)].filter(Boolean).join(' · '))}</small></span>${ico('chev')}</button>`;
     el.innerHTML = `<div class="tools"><div><button class="glass round" data-back aria-label="Back">${ico('left')}</button></div></div>
-      <div class="setup"><h1>Choose covers</h1><p>${u.length ? 'Tap a video and pick the movie or show it belongs to.' : 'Every video has a home.'}</p>${u.map(li).join('')}
+      <div class="setup"><h1>Choose covers</h1><p>${u.length ? 'No match turned up for these, so they’re under their own names. Tap one to pick a cover.' : 'Everything has a cover.'}</p>${u.map(l => l.length === 1 ? li(l[0]) : `<button class="line" data-match="${esc(l[0].id)}"><span>${esc(parse(l[0]).title)}<small>${l.length} videos</small></span>${ico('chev')}</button>`).join('')}
       ${o.length ? `<h3 style="margin:34px 0 4px">Clips and home videos</h3>${o.slice(0, 100).map(li).join('')}` : ''}</div>`;
   };
   stack[stack.length - 1].draw = draw; draw();
 }
-// "Are these right?" One tick per movie or show, never one per file.
-function askGuesses() {
-  if (!guesses().some(([, g]) => !g.seen) || stack.length || !P.hidden || document.activeElement?.tagName === 'INPUT') return;
-  review();
-}
+// Best guesses are already sorted. This is where you can check them, one tick per movie or show.
 function review() {
   let list = guesses(); if (!list.length) return;
   const off = new Set(), files = g => g.ids.map(id => S.files[id]).filter(Boolean);
@@ -481,26 +590,26 @@ function review() {
     const where = ss.length === 1 ? seasonName(h, ss[0]) : ss.length ? (h.id.includes('~') && ARCS[norm(h.name)] ? ss.map(s => seasonName(h, s)).join(', ') : `${ss.length} seasons`) : '';
     return [`${fs.length} episode${fs.length > 1 ? 's' : ''}`, where].filter(Boolean).join(' · ');
   };
-  const el = sheet('Are these right?', 'The file names weren’t exact, so these are best guesses. Untick any that are wrong, or tap one to change it.', '<div class="opts"></div>');
+  const el = sheet('Are these right?', 'These are already sorted, but the names weren’t exact. Untick any that are wrong, or tap one to change it.', '<div class="opts"></div>');
   const draw = () => {
     list = guesses(); if (!list.length) { if (stack[stack.length - 1]?.el === el) back(); return; }
     const n = list.filter(([k]) => !off.has(k)).length;
     $('.opts', el).innerHTML = list.map(([k, g]) => { const h = variant(g.hit, g.fan); return `<div class="guess ${off.has(k) ? 'no' : ''}"><button class="who" data-fix="${esc(k)}"><span class="poster" style="--h:${hue(h.name)}"><span class="alt">${esc(h.name)}</span>${pic(g.hit.poster) ? `<img src="${pic(g.hit.poster)}" alt="">` : ''}</span><span><b>${esc(h.name)}</b><small>${esc([g.hit.year || '', about(g)].filter(Boolean).join(' · '))}</small><small class="file">${esc(files(g)[0]?.name)}</small></span></button><button class="tickbox" role="checkbox" aria-checked="${!off.has(k)}" data-tick="${esc(k)}" aria-label="${esc(h.name)} is right">${ico('check')}</button></div>`; }).join('')
-      + `<div class="foot"><button class="solid" data-yes>${n === list.length ? (n === 1 ? 'Yes, add it' : `Yes, add all ${n}`) : n ? `Add ${n}, skip ${list.length - n}` : 'None of these'}</button></div>`;
+      + `<div class="foot"><button class="solid" data-yes>${n === list.length ? (n === 1 ? 'Yes, it’s right' : 'Yes, all right') : `Undo ${list.length - n}, keep ${n}`}</button></div>`;
   };
-  Object.assign(stack[stack.length - 1], { draw, gone: () => { guesses().forEach(([, g]) => { g.seen = true; }); save('guess'); } }); draw();
+  stack[stack.length - 1].draw = draw; draw();
   el.addEventListener('click', async e => {
     const q = a => e.target.closest(`[data-${a}]`); let b;
     if (b = q('tick')) { const k = b.dataset.tick; off.has(k) ? off.delete(k) : off.add(k); const y = el.firstElementChild.scrollTop; draw(); el.firstElementChild.scrollTop = y; }
     else if (b = q('fix')) { const g = S.guess[b.dataset.fix]; if (g) matchSheet(g.ids[0], null, g.ids); }
     else if (b = q('yes')) {
-      b.disabled = true; b.textContent = 'Adding…'; let n = 0, skip = 0;
+      let undone = 0;
       for (const [k, g] of list) {
-        if (off.has(k)) { files(g).forEach(f => { if (!S.m[f.id]) S.tried[f.id] = 1e15; }); skip++; } else n += await settle(files(g), g.type, g.hit, g.fan);
+        if (off.has(k)) { const l = files(g), p = parse(l[0]); undone++; await settle(l, g.type, { id: `auto:${g.type}${norm(p.title)}${p.year || ''}`, name: p.title, year: p.year }, g.fan); l.forEach(f => { S.tried[f.id] = 1e15; }); }
         delete S.guess[k];
       }
-      save('guess'); save('tried'); await back(); render(); fillMeta().then(() => render());
-      toast(n ? `Added ${n} video${n > 1 ? 's' : ''}` : 'Skipped. Find them under Choose covers.'); if (n && skip) toast(`Added ${n} videos. Skipped ones are under Choose covers.`, 4000);
+      save('guess'); save('tried'); await back(); render();
+      toast(undone ? 'Fixed. Pick the right ones under Without a cover.' : 'Great, all set', 3500);
     }
   });
 }
@@ -508,7 +617,7 @@ function matchSheet(fid, from, group) {
   const f = S.files[fid]; if (!f) return;
   const g = parse(f), cur = S.m[fid]; let type = from?.type || g.type, s = cur?.[2] || g.s || 1, e = cur?.[3] || g.e || 1, seq = 0, res = [];
   // Files that clearly belong with this one move together.
-  const mates = Object.values(S.files).filter(x => { if (x.id === fid) return false; if (group) return group.includes(x.id); if (from) return from.files.some(y => y.id === x.id); const m = S.m[x.id]; if (m && m[0] !== 'o') return false; const h = parse(x); return h.type === 's' && keyOf(h) === keyOf(g); });
+  const mates = Object.values(S.files).filter(x => { if (x.id === fid) return false; if (group) return group.includes(x.id); if (from) return S.m[x.id]?.[1] === from.id; if (!loose(x.id) && S.m[x.id][0] !== 'o') return false; const h = parse(x); return h.type === 's' && keyOf(h) === keyOf(g); });
   let all = mates.length > 0, auto = g.e !== null || !!g.rest, fan = !!g.edit;
   const sw = (k, on, t, sub) => `<button class="line" role="switch" aria-checked="${on}" data-sw="${k}"><span>${t}${sub ? `<small>${sub}</small>` : ''}</span><i class="toggle"></i></button>`;
   sheet('What is this?', esc(f.name) + (mates.length && group ? ` and ${mates.length} more` : ''), `<div class="seg"><button data-type="m">Movie</button><button data-type="s">Show</button></div>
@@ -540,12 +649,11 @@ function matchSheet(fid, from, group) {
         if (!auto) assign(f, 's', h, s, e);
         const eps = /^tt/.test(hit.id) ? (await meta('s', hit.id))?.eps : null;
         for (const x of place(set.map(x => ({ f: x, g: parse(x) })), eps, !!edit, h.name)) {
-          if (x.ok) assign(x.f, 's', h, x.s, x.e);
-          else if (old[x.f.id]?.[0] === 's') assign(x.f, 's', h, old[x.f.id][2], old[x.f.id][3]);
-          else if (x.f === f) assign(f, 's', h, s, e);
+          const was = old[x.f.id];
+          if (x.loose && was?.[0] === 's') assign(x.f, 's', h, was[2], was[3]); else assign(x.f, 's', h, x.s, x.e);
         }
       }
-      for (const k in S.guess) { S.guess[k].ids = S.guess[k].ids.filter(id => !S.m[id] || S.m[id][1] !== h.id && S.guess[k].fan && !group?.includes(id)); if (!S.guess[k].ids.length) delete S.guess[k]; }
+      for (const k in S.guess) { S.guess[k].ids = S.guess[k].ids.filter(id => id !== fid && !(more && mates.some(x => x.id === id))); if (!S.guess[k].ids.length) delete S.guess[k]; }
       save('guess'); if (type === 'm') await Promise.race([meta(type, hit.id), wait(1500)]);
       render(); await back(); if (from) { await back(); openTitle(h.id); }
       toast(`Saved as ${h.name}`);
@@ -559,7 +667,7 @@ function matchSheet(fid, from, group) {
       else if (b = q('sw')) { const k = b.dataset.sw; if (k === 'all') all = !all; else if (k === 'fan') fan = !fan; else auto = !auto; head(); }
       else if (b = q('i')) { if (res[b.dataset.i]) done(res[b.dataset.i]); }
       else if (q('own')) { const n = inp.value.trim() || g.title; done({ id: 'own:' + type + norm(n), name: n, year: g.year }); }
-      else if (q('hide')) { [f, ...(group ? mates : [])].forEach(x => { S.m[x.id] = ['x', '', 0, 0, Date.now(), '', 0]; mark('m', x.id); }); for (const k in S.guess) { S.guess[k].ids = S.guess[k].ids.filter(id => !S.m[id]); if (!S.guess[k].ids.length) delete S.guess[k]; } save('guess'); await back(); toast('Hidden. Bring it back in Settings.'); }
+      else if (q('hide')) { [f, ...(group ? mates : [])].forEach(x => { S.m[x.id] = ['x', '', 0, 0, Date.now(), '', 0]; mark('m', x.id); }); for (const k in S.guess) { S.guess[k].ids = S.guess[k].ids.filter(id => S.m[id]?.[0] !== 'x'); if (!S.guess[k].ids.length) delete S.guess[k]; } save('guess'); await back(); toast('Hidden. Bring it back in Settings.'); }
     });
     head(); look();
   });
@@ -603,6 +711,7 @@ function settings() {
   sheet('Settings', S.synced ? `${Object.keys(S.files).length} videos in your Drive` : '', `
     <button class="line" data-a="update"><span>Check for an app update<small>You have the ${VERSION} version</small></span>${ico('chev')}</button>
     <button class="line" data-a="refresh"><span>Check Drive for new videos</span>${ico('chev')}</button>
+    <button class="line" data-a="tidy"><span>Sort everything again<small>Covers, seasons, order and newest copies</small></span>${ico('chev')}</button>
     <button class="line" data-a="sort"><span>Choose covers</span>${ico('chev')}</button>
     ${hid.length ? `<button class="line" data-a="unhide"><span>Bring back ${hid.length} hidden video${hid.length > 1 ? 's' : ''}</span>${ico('chev')}</button>` : ''}
     <button class="line" data-a="file"><span>Play a video on this phone</span>${ico('chev')}</button>
@@ -619,10 +728,11 @@ function settings() {
       }
       if (a === 'file') { pickFile(); return; }
       await back();
-      if (a === 'refresh') { for (const k in S.tried) if (S.tried[k] < 1e14) delete S.tried[k]; toast('Checking your Drive'); sync(true); }
+      if (a === 'refresh') { S.tried = { v: 3 }; toast('Checking your Drive'); sync(true); }
+      if (a === 'tidy') { toast('Sorting everything…', 60000); S.tried = { v: 3 }; for (const id in S.m) if (S.m[id][0] === 'u') delete S.m[id]; const moved = await resort(true); await sync(); render(); toast(moved ? `Done. Moved ${moved} episode${moved > 1 ? 's' : ''}.` : 'Done. Everything is in order.', 4000); }
       if (a === 'sort') sortPage(); if (a === 'setup') setup();
       if (a === 'unhide') { hid.forEach(f => { S.m[f.id] = ['o', '', 0, 0, Date.now(), '', 0]; mark('m', f.id); }); sortPage(); }
-      if (a === 'off') { await push(); for (const k of KEYS) { S[k] = Array.isArray(S[k]) ? [] : typeof S[k] === 'object' ? {} : typeof S[k] === 'number' ? 0 : ''; await put(k, S[k]); } tok = null; shown = ''; render(true); }
+      if (a === 'off') { await push(); for (const k of KEYS) { S[k] = Array.isArray(S[k]) ? [] : typeof S[k] === 'object' ? {} : typeof S[k] === 'number' ? 0 : ''; await put(k, S[k]); } useArt(); tok = null; shown = ''; render(true); }
     });
   });
 }
@@ -682,11 +792,11 @@ function play(f, zero) {
   if (!Engine.supported) return toast('Update to iOS 17.1 or later to play videos here', 5000);
   E?.destroy(); savePos();
   const t = S.m[f.id] ? titleOf(S.m[f.id][1]) : null; let next = null;
-  if (t?.type === 's') { const i = t.files.findIndex(x => x.id === f.id), c = t.files[i]; f = c; next = t.files.slice(i + 1).find(x => x.s !== c.s || x.e !== c.e) || null; }
+  if (t?.type === 's') { let i = t.files.findIndex(x => x.id === f.id); if (i < 0) i = Math.max(0, t.files.findIndex(x => t.old[x.id]?.some(y => y.id === f.id))); const c = t.files[i]; f = c; next = t.files.slice(i + 1).find(x => x.s !== c.s || x.e !== c.e) || null; }
   now = { f, t, next, last: 0 };
   if (P.hidden) { P.hidden = false; const el = P; stack.push({ el, close: shut }); history.pushState({ n: stack.length }, ''); document.body.style.overflow = 'hidden'; }
   Edge.open();
-  const name = t ? t.name : parse(f).title, sub = t?.type === 's' ? `S${f.s} E${f.e} · ${epName(t, f)}` : t?.year || '';
+  const name = t ? t.name : parse(f).title, sub = t?.type === 's' ? `${tag(f)} · ${epName(t, f)}` : t?.year || '';
   $('#ptitle').textContent = name; $('#psub').textContent = sub; $('#pnext').hidden = !next; $('#cues').innerHTML = ''; note('');
   P.classList.add('busy'); P.classList.toggle('fill', !!S.prefs.fill); touchHud(true); tick();
   const e = E = new Engine(V); e.prime(); V.playbackRate = S.prefs.speed || 1;
@@ -717,9 +827,16 @@ const two = l => ({ eng: 'en', spa: 'es', fre: 'fr', fra: 'fr', ger: 'de', deu: 
 const lang = l => { try { return !l || /^(und|mis|zxx)$/.test(l) ? '' : new Intl.DisplayNames(['en'], { type: 'language' }).of(two(l)); } catch { return ''; } };
 function pickSub(e) { if (e.sub) return; const w = S.prefs.sub; e.sub = w ? e.subs.find(s => two(s.lang) === w && !s.forced) || null : e.subs.find(s => s.forced && two(s.lang) === two(e.a?.lang)) || null; }
 function failed(e) {
-  console.warn(e); P.classList.remove('busy'); touchHud(true);
-  if (e instanceof PlayError || e.fatal || e instanceof LinkError) { note(e.message); return; }
-  note(navigator.onLine === false ? 'You’re offline. Tap play to try again.' : 'Lost the connection to Google Drive. Tap play to try again.'); now.lost = true;
+  console.warn(e); P.classList.remove('busy', 'playing'); touchHud(true);
+  if (noRange && navigator.serviceWorker?.controller && !localStorage.getItem('nosw')) {   // the app's own offline helper is in the way
+    localStorage.setItem('nosw', '1'); note('Fixing the connection. Flicks will reopen, then press play again.');
+    navigator.serviceWorker.getRegistration().then(r => r?.unregister()).finally(() => setTimeout(() => location.reload(), 1800)); return;
+  }
+  const plain = e instanceof PlayError || e.fatal || e instanceof LinkError;
+  note(plain ? e.message : navigator.onLine === false ? 'You’re offline. Tap play to try again.' : e.net ? 'Google Drive isn’t answering. Tap play to try again.' : 'Something went wrong with this video. Tap play to try again.');
+  const why = [e.net ? 'Drive' : 'Player', e.where, e.reason || e.status, e.name !== 'Error' && e.name, !plain && e.message, E?.vcodec, E?.a?.codec, VERSION.replace('December ', '12/').replace(', 2026', '')].filter(Boolean).join(' · ');
+  $('#pnote').insertAdjacentHTML('beforeend', `<small>${esc(why)}</small>`);
+  if (!plain) now.lost = true;
 }
 function savePos() {
   if (!now || !E || !isFinite(V.duration) || !V.duration || E.startAt || V.currentTime < 5) return;
@@ -741,12 +858,12 @@ V.addEventListener('pause', () => { P.classList.remove('playing'); savePos(); to
 for (const n of ['waiting', 'seeking']) V.addEventListener(n, () => { if (E) P.classList.add('busy'); });
 for (const n of ['playing', 'canplay', 'seeked']) V.addEventListener(n, () => { if (V.readyState > 2) { P.classList.remove('busy'); if (n === 'playing') note(''); } });
 V.addEventListener('ended', () => { savePos(); if (now?.next) play(now.next); else back(); });
-V.addEventListener('error', () => { if (E && V.error && V.getAttribute('src')) failed(new PlayError('decode', 'This video can’t be played on this device.')); });
+V.addEventListener('error', async () => { const e = E, x = V.error; if (!e || !x || !V.getAttribute('src') || e.mending) return; if (!(await e.recover(x)) && E === e) failed(Object.assign(new PlayError('decode', 'This video can’t be played on this device.'), { reason: x.message || 'code ' + x.code })); });
 let lastCue = ''; const cueLoop = () => { if (E?.sub || lastCue) { const h = E?.cue(V.currentTime) || ''; if (h !== lastCue) $('#cues').innerHTML = lastCue = h; } }; setInterval(cueLoop, 100);
 
 const acts = {
   close: () => back(), back: () => hop(-10), fwd: () => hop(10), next: () => now?.next && play(now.next),
-  play() { if (now?.lost) { now.lost = false; note(''); P.classList.add('busy'); if (E.sb) E.retry(); else { play(now.f); return; } } V.paused ? V.play().catch(() => {}) : V.pause(); },
+  play() { if (now?.lost) { now.lost = false; note(''); P.classList.add('busy'); tok = null; if (E.sb && E.level < 2 && !E.sbError) E.retry(); else { play(now.f); return; } } V.paused ? V.play().catch(() => {}) : V.pause(); },
   rotate() { turnVars(); P.classList.toggle('rot'); touchHud(); },
   async pip() { try { if (V.webkitSetPresentationMode) V.webkitSetPresentationMode(V.webkitPresentationMode === 'picture-in-picture' ? 'inline' : 'picture-in-picture'); else if (document.pictureInPictureElement) await document.exitPictureInPicture(); else await V.requestPictureInPicture(); } catch { note('Picture in picture isn’t available here', 2500); } },
   options() {
@@ -811,7 +928,7 @@ document.addEventListener('click', e => {
 document.addEventListener('input', e => { if (e.target.id !== 'q') return; query = e.target.value; $('[data-clear]').hidden = !query; $('#hits').innerHTML = hits(); });
 document.addEventListener('keydown', e => { if (e.target.id === 'q' && e.key === 'Enter') e.target.blur(); });
 const fresh = () => { checkUpdate(); if (S.link && !E && Date.now() - S.synced > 10 * 6e4) sync(); };
-document.addEventListener('visibilitychange', () => { if (document.hidden) { savePos(); push(true); } else fresh(); });
+document.addEventListener('visibilitychange', () => { if (document.hidden) { savePos(); push(true); } else { shownAt = Date.now(); setTimeout(fresh, 1200); } });
 addEventListener('online', fresh);
 setInterval(() => { if (!document.hidden) fresh(); }, 10 * 6e4);
 addEventListener('pagehide', () => { savePos(); push(true); });
@@ -854,11 +971,12 @@ async function applyUpdate(asked) {
 /* ================= start ================= */
 history.replaceState({ n: 0 }, ''); history.scrollRestoration = 'manual';
 for (const k of KEYS) { const v = await get(k); if (v !== undefined && v !== null && typeof v === typeof S[k]) S[k] = v; }
+useArt();
 let was = null; try { was = JSON.parse(sessionStorage.getItem('ui')); sessionStorage.removeItem('ui'); } catch {}
 if (was && screens[was.tab]) ({ tab, genre, query } = was);
 if (S.link && !S.prefs.at && Object.keys(S.prefs).length) savePrefs();
 render(true); drop(); requestAnimationFrame(() => drop());
 if (was) { scrollTo(0, was.y); if (was.title) { openTitle(was.title); if (stack.length) stack[stack.length - 1].el.scrollTop = was.ty; } toast('Flicks was updated', 6000); }
 sync();
-if ('serviceWorker' in navigator && isSecureContext) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
+if ('serviceWorker' in navigator && isSecureContext && !localStorage.getItem('nosw')) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => {});
 if (isSecureContext && self.caches) for (const s of [2, 25, 90]) setTimeout(() => checkUpdate(), s * 1000);

@@ -88,13 +88,17 @@ export class ByteStore {
         const have = this.chunks.get(st.cur)?.got || 0;
         let pos = st.cur * CHUNK + have;
         const end = Math.min(st.to * CHUNK, this.size);
+        // Phones sometimes leave a request hanging after sleep, so give up on silence and ask again.
+        const one = new AbortController(), stop = () => one.abort(); let quiet, hung = false;
+        const alarm = () => { clearTimeout(quiet); quiet = setTimeout(() => { hung = true; one.abort(); }, 15000); };
+        st.ctl.signal.addEventListener('abort', stop); alarm();
         try {
-          const body = await this.open(pos, end, st.ctl.signal);
-          const rd = body.getReader();
+          const got = await this.open(pos, end, one.signal, tries), body = got.body || got, part = got.end || end;
+          const rd = body.getReader(); let first = true;
           for (;;) {
             const { done, value } = await rd.read();
             if (done) break;
-            tries = 0;
+            alarm(); tries = 0; if (first) { first = false; got.good?.(); }
             let v = value;
             while (v.length) {
               const k = Math.floor(pos / CHUNK), off = pos - k * CHUNK;
@@ -111,12 +115,13 @@ export class ByteStore {
             this.wake();
           }
           if (pos >= end) { st.cur = st.to; break; }
-          throw new Error('The connection ended early');
-        } catch (err) {
+          if (pos < part) throw new Error('The connection ended early');
+        } catch (x) {
           if (st.ctl.signal.aborted) return;
-          if (err.fatal || ++tries > 6) { this.error = err; return; }
-          await sleep(Math.min(400 * 2 ** tries, 6000));
-        }
+          const err = hung ? new Error('No data for 15 seconds') : x instanceof Error ? x : new Error(String(x?.message || x));
+          if (err.fatal || ++tries > 7) { err.net = true; this.error = err; return; }
+          await sleep(Math.min(250 * 2 ** tries, 5000));
+        } finally { clearTimeout(quiet); st.ctl.signal.removeEventListener('abort', stop); }
       }
     } finally { this.streams.delete(st); this.wake(); }
   }
@@ -338,7 +343,7 @@ export class Engine extends EventTarget {
   constructor(video) {
     super();
     this.v = video; this.sid = 0; this.pumped = 0; this.base = 0; this.q = Promise.resolve();
-    this.audio = []; this.subs = []; this.sub = null; this.dead = false;
+    this.audio = []; this.subs = []; this.sub = null; this.dead = false; this.level = 0;
     this.onSeeking = () => this.seeked();
     video.addEventListener('seeking', this.onSeeking);
     this.dog = setInterval(() => this.watch(), 700);
@@ -409,8 +414,9 @@ export class Engine extends EventTarget {
 
   async pickAudio(a) {
     this.a = a; this.convert = false;
-    let cs = a?.native ? a.cs : null;
-    if (a && !a.native) {
+    const asIs = a?.native && !this.level;
+    let cs = asIs ? a.cs : null;
+    if (a && !asIs) {
       this.emit('note', 'Preparing sound…');
       const ok = a.codec && await readyToConvert(a.t).catch(e => (console.warn(e), false));
       if (ok) { this.convert = true; cs = 'mp4a.40.2'; }
@@ -425,6 +431,25 @@ export class Engine extends EventTarget {
     await this.pickAudio(a);
     await this.op(() => { if (this.sb.changeType) this.reset(); this.sb.changeType?.(this.mime); });
     this.run(at);
+  }
+
+  // If Safari chokes on the file as it is, rebuild with converted sound, then without sound.
+  async recover(why) {
+    if (this.dead || !this.duration) return false;
+    if (this.mending) return true;
+    const a = this.a; this.level = a && !this.convert && !this.level ? 1 : 2;
+    if (this.tried === this.level || (this.level === 2 && !a)) return false;
+    this.tried = this.level; this.mending = true; console.warn('recovering', this.level, why);
+    try {
+      const at = this.startAt || this.v.currentTime || this.base || 0;
+      this.sid++; this.out?.cancel().catch(() => {}); this.mkv?.stop(); this.sb = null; this.q = Promise.resolve();
+      const old = this.url; this.emit('note', this.level === 1 ? 'Trying another way to play this…' : 'Safari can’t play this sound, so it’s off');
+      this.prime(); if (old) URL.revokeObjectURL(old);
+      await this.opened; await this.pickAudio(this.level === 2 ? null : a);
+      if (this.dead) return true;
+      this.sbError = false; this.sb = this.ms.addSourceBuffer(this.mime); this.sb.addEventListener('error', () => { this.sbError = true; });
+      this.ms.duration = this.duration; this.startAt = at; this.run(at); return true;
+    } catch (x) { console.warn(x); return false; } finally { this.mending = false; }
   }
 
   // Everything that touches the SourceBuffer goes through one queue.
@@ -544,7 +569,7 @@ export class Engine extends EventTarget {
       await out.finalize(); await drain();
       if (live()) { this.ended = id; await this.op(() => { if (live() && this.ms.readyState === 'open') this.ms.endOfStream(); }); }
     } catch (e) {
-      if (live() && e.name !== 'AbortError' && !(e instanceof MB.InputDisposedError)) this.emit('error', e);
+      if (live() && e.name !== 'AbortError' && !(e instanceof MB.InputDisposedError)) { if (e.net || (e instanceof PlayError && e.code !== 'decode') || !(await this.recover(e))) this.emit('error', e); }
     } finally { if (this.convert) try { ap?.close(); } catch {} vi?.return?.().catch?.(() => {}); ai?.return?.().catch?.(() => {}); }
   }
 
